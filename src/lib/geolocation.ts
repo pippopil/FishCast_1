@@ -1,16 +1,57 @@
+import { registerPlugin } from '@capacitor/core';
 import { Geolocation as CapacitorGeolocation } from '@capacitor/geolocation';
-import { isCapacitorNative } from './apiClient';
+import { isAndroidCapacitor, isCapacitorNative } from './apiClient';
 import { haversineMeters, pointInWaterBody } from './fishLogic';
 import type { LatLng, WaterBody } from './types';
 
+interface NativeGpsStatusResult {
+  fineGranted: boolean;
+  coarseGranted: boolean;
+  permissionState: 'granted' | 'prompt' | 'denied';
+  locationEnabled: boolean;
+  gpsEnabled: boolean;
+  networkEnabled: boolean;
+}
+
+interface NativeGpsPositionResult {
+  latitude: number;
+  longitude: number;
+  accuracy?: number;
+  altitude?: number;
+  speed?: number;
+  timestamp?: number;
+  provider?: string;
+  isLastKnown?: boolean;
+}
+
+interface NativeGpsPluginContract {
+  checkStatus(): Promise<NativeGpsStatusResult>;
+  requestLocationPermission(): Promise<{
+    permissionState: 'granted' | 'denied';
+    fineGranted: boolean;
+    coarseGranted: boolean;
+  }>;
+  getCurrentPosition(options?: {
+    timeoutMs?: number;
+    maximumAgeMs?: number;
+    forceFresh?: boolean;
+    enableHighAccuracy?: boolean;
+  }): Promise<NativeGpsPositionResult>;
+}
+
+const NativeGps = registerPlugin<NativeGpsPluginContract>('NativeGps');
+
 const LAST_GPS_STORAGE_KEY = 'fishcast_last_gps_v1';
 const DEFAULT_GPS_CACHE_TTL_MS = 5 * 60 * 1000;
+const OFFLINE_FALLBACK_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export interface GeolocationFix {
   coords: LatLng;
   accuracy_m: number | null;
-  source: 'capacitor' | 'browser' | 'cached';
+  source: 'native_gps' | 'capacitor' | 'browser' | 'cached';
   timestamp?: number;
+  provider?: string;
+  isLastKnown?: boolean;
 }
 
 export interface GpsSampleInput {
@@ -290,6 +331,7 @@ export type LocationPermissionState = 'granted' | 'prompt' | 'denied' | 'unsuppo
 
 export type GeolocationErrorCode =
   | 'permission_denied'
+  | 'location_disabled'
   | 'position_unavailable'
   | 'timeout'
   | 'insecure_context'
@@ -301,6 +343,7 @@ export interface GeolocationAttemptResult {
   errorTitle?: string;
   errorDetail?: string;
   permissionState: LocationPermissionState;
+  usedOfflineCache?: boolean;
 }
 
 export function describeGeolocationError(code: GeolocationErrorCode): { title: string; detail: string } {
@@ -309,19 +352,25 @@ export function describeGeolocationError(code: GeolocationErrorCode): { title: s
       return {
         title: 'Доступ к геолокации запрещён',
         detail:
-          'Разрешите доступ к местоположению для «Клёвый прогноз» в настройках устройства или браузера, затем нажмите «Повторить».',
+          'Разрешите доступ к местоположению (точное местоположение) для «Клёвый прогноз» в настройках телефона, затем нажмите «Повторить».',
+      };
+    case 'location_disabled':
+      return {
+        title: 'Служба геолокации выключена',
+        detail:
+          'Включите «Местоположение / GPS» в шторке Android, затем нажмите «Повторить».',
       };
     case 'position_unavailable':
       return {
-        title: 'Не удалось определить координаты',
+        title: 'Нет сигнала спутников GPS',
         detail:
-          'Службы геолокации отключены или отсутствует сигнал спутников/сети. Включите GPS (высокая точность) на устройстве и выйдите на открытое место.',
+          'Без интернета «холодный» поиск спутников GPS/ГЛОНАСС занимает 15–30 сек. Выйдите на открытое место (не в помещении) и нажмите «Повторить».',
       };
     case 'timeout':
       return {
-        title: 'Превышено время ожидания GPS',
+        title: 'Спутники GPS ещё ищут сигнал',
         detail:
-          'Устройство не успело получить координаты от спутников. Попробуйте снова на открытом воздухе или включите определение по Wi‑Fi и мобильной сети.',
+          'В офлайн-режиме первый захват спутников GPS/ГЛОНАСС может занять до 30–40 секунд на открытом воздухе. Подержите телефон под открытым небом и нажмите «Повторить».',
       };
     case 'insecure_context':
       return {
@@ -343,6 +392,23 @@ export function describeGeolocationError(code: GeolocationErrorCode): { title: s
  * any GPS / triangulation flow (works in both Capacitor Android/iOS and Web).
  */
 export async function checkLocationPermission(): Promise<LocationPermissionState> {
+  // On Android Capacitor, check permissions directly via NativeGps (LocationManager / ContextCompat)
+  // so missing Google Play Services or disabled network provider never breaks the check.
+  if (isAndroidCapacitor()) {
+    try {
+      const status = await NativeGps.checkStatus();
+      if (status.fineGranted || status.coarseGranted || status.permissionState === 'granted') {
+        return 'granted';
+      }
+      if (status.permissionState === 'denied') {
+        return 'denied';
+      }
+      return 'prompt';
+    } catch {
+      // Fall through to CapacitorGeolocation / WebView check
+    }
+  }
+
   if (isCapacitorNative()) {
     try {
       const perms = await CapacitorGeolocation.checkPermissions();
@@ -386,6 +452,18 @@ export async function ensureLocationPermission(): Promise<LocationPermissionStat
     return current;
   }
 
+  if (isAndroidCapacitor()) {
+    try {
+      const req = await NativeGps.requestLocationPermission();
+      if (req.fineGranted || req.coarseGranted || req.permissionState === 'granted') {
+        return 'granted';
+      }
+      return 'denied';
+    } catch {
+      // Fall through to CapacitorGeolocation permission prompt
+    }
+  }
+
   if (isCapacitorNative()) {
     try {
       const req = await CapacitorGeolocation.requestPermissions();
@@ -402,14 +480,92 @@ export async function ensureLocationPermission(): Promise<LocationPermissionStat
 }
 
 function classifyNativeGeolocationError(err: unknown): GeolocationErrorCode {
-  const msg = String((err as { message?: string })?.message ?? err ?? '').toLowerCase();
-  if (msg.includes('denied') || msg.includes('permission') || msg.includes('not authorized')) {
+  const errObj = err as { code?: string; message?: string } | null;
+  const code = String(errObj?.code ?? '').toLowerCase();
+  const msg = String(errObj?.message ?? err ?? '').toLowerCase();
+  if (code === 'permission_denied' || msg.includes('denied') || msg.includes('permission') || msg.includes('not authorized')) {
     return 'permission_denied';
   }
-  if (msg.includes('timeout') || msg.includes('timed out')) {
+  if (
+    code === 'location_disabled' ||
+    code === 'os-plug-gloc-0007' ||
+    msg.includes('not enabled') ||
+    msg.includes('services are disabled')
+  ) {
+    return 'location_disabled';
+  }
+  if (code === 'timeout' || code === 'os-plug-gloc-0010' || msg.includes('timeout') || msg.includes('timed out')) {
     return 'timeout';
   }
   return 'position_unavailable';
+}
+
+function normalizeFix(
+  lat: number,
+  lng: number,
+  accuracy: number | null | undefined,
+  source: GeolocationFix['source'],
+  extra?: { provider?: string; isLastKnown?: boolean; timestamp?: number }
+): GeolocationFix | null {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat === 0 && lng === 0) return null;
+  const coords: LatLng = {
+    lat: Number(lat.toFixed(5)),
+    lng: Number(lng.toFixed(5)),
+  };
+  const accuracy_m =
+    typeof accuracy === 'number' && Number.isFinite(accuracy) ? Math.round(accuracy) : null;
+  saveGpsOrigin(coords, accuracy_m);
+  return {
+    coords,
+    accuracy_m,
+    source,
+    timestamp: extra?.timestamp && extra.timestamp > 0 ? extra.timestamp : Date.now(),
+    provider: extra?.provider,
+    isLastKnown: extra?.isLastKnown,
+  };
+}
+
+/**
+ * Direct Android LocationManager resolution via NativeGpsPlugin.
+ * Works 100% offline with GPS/GLONASS satellites and never invokes GMS/IONGLOCController.
+ */
+async function resolveAndroidDirectLocation(
+  highAccuracy: boolean,
+  timeoutMs: number,
+  forceFresh: boolean
+): Promise<{ fix: GeolocationFix | null; errorCode?: GeolocationErrorCode; pluginAvailable: boolean }> {
+  if (!isAndroidCapacitor()) {
+    return { fix: null, pluginAvailable: false };
+  }
+
+  try {
+    const pos = await NativeGps.getCurrentPosition({
+      enableHighAccuracy: highAccuracy,
+      timeoutMs: Math.max(timeoutMs, 22_000),
+      maximumAgeMs: forceFresh ? 0 : 60_000,
+      forceFresh,
+    });
+    const fix = normalizeFix(pos.latitude, pos.longitude, pos.accuracy, 'native_gps', {
+      provider: pos.provider,
+      isLastKnown: pos.isLastKnown,
+      timestamp: pos.timestamp,
+    });
+    if (fix) {
+      return { fix, pluginAvailable: true };
+    }
+    return { fix: null, errorCode: 'position_unavailable', pluginAvailable: true };
+  } catch (err) {
+    const msg = String((err as { message?: string })?.message ?? err ?? '').toLowerCase();
+    if (msg.includes('not implemented') || msg.includes('does not have web implementation')) {
+      return { fix: null, pluginAvailable: false };
+    }
+    return {
+      fix: null,
+      errorCode: classifyNativeGeolocationError(err),
+      pluginAvailable: true,
+    };
+  }
 }
 
 async function resolveNativeCapacitorLocation(
@@ -421,60 +577,28 @@ async function resolveNativeCapacitorLocation(
 
   const formatPos = (pos: { coords?: { latitude: number; longitude: number; accuracy?: number } } | null): GeolocationFix | null => {
     if (!pos?.coords) return null;
-    if (!Number.isFinite(pos.coords.latitude) || !Number.isFinite(pos.coords.longitude)) return null;
-    const coords: LatLng = {
-      lat: Number(pos.coords.latitude.toFixed(5)),
-      lng: Number(pos.coords.longitude.toFixed(5)),
-    };
-    const accuracy_m =
-      typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
-        ? Math.round(pos.coords.accuracy)
-        : null;
-    saveGpsOrigin(coords, accuracy_m);
-    return {
-      coords,
-      accuracy_m,
-      source: 'capacitor',
-      timestamp: Date.now(),
-    };
+    return normalizeFix(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, 'capacitor');
   };
 
   let lastError: GeolocationErrorCode = 'position_unavailable';
 
-  // Step 1: High-accuracy FusedLocation / GPS fix
+  // Step 1: High-accuracy GPS fix (20s+ window for offline cold satellite start)
   try {
     const pos = await CapacitorGeolocation.getCurrentPosition({
       enableHighAccuracy: highAccuracy,
-      timeout: Math.max(timeoutMs, 10000),
-      maximumAge: forceFresh ? 0 : 30_000,
+      timeout: Math.max(timeoutMs, 20_000),
+      maximumAge: forceFresh ? 0 : 60_000,
     });
     const fix = formatPos(pos);
     if (fix) return { fix };
   } catch (err) {
     lastError = classifyNativeGeolocationError(err);
-    if (lastError === 'permission_denied') {
-      return { fix: null, errorCode: 'permission_denied' };
+    if (lastError === 'permission_denied' || lastError === 'location_disabled') {
+      return { fix: null, errorCode: lastError };
     }
   }
 
-  // Step 2: Fast network/Wi-Fi/cell FusedLocation (essential indoors or before cold GPS lock)
-  try {
-    const pos = await CapacitorGeolocation.getCurrentPosition({
-      enableHighAccuracy: false,
-      timeout: 10000,
-      maximumAge: 120_000,
-    });
-    const fix = formatPos(pos);
-    if (fix) return { fix };
-  } catch (err) {
-    const errCode = classifyNativeGeolocationError(err);
-    if (errCode === 'permission_denied') {
-      return { fix: null, errorCode: 'permission_denied' };
-    }
-    lastError = errCode;
-  }
-
-  // Step 3: Single-shot watchPosition fallback for Android devices with empty last-known location cache
+  // Step 2: High-accuracy watchPosition to actively wake hardware GPS receiver offline
   try {
     const watchResult = await new Promise<{ fix: GeolocationFix | null; errorCode?: GeolocationErrorCode }>((resolve) => {
       let settled = false;
@@ -488,13 +612,15 @@ async function resolveNativeCapacitorLocation(
         }
         resolve(val);
       };
-      const timer = setTimeout(() => done({ fix: null, errorCode: 'timeout' }), 8000);
+      const timer = setTimeout(() => done({ fix: null, errorCode: 'timeout' }), 15_000);
       void CapacitorGeolocation.watchPosition(
-        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60_000 },
+        { enableHighAccuracy: true, timeout: 15_000, maximumAge: 60_000 },
         (pos, err) => {
           if (err) {
             const code = classifyNativeGeolocationError(err);
-            if (code === 'permission_denied') done({ fix: null, errorCode: code });
+            if (code === 'permission_denied' || code === 'location_disabled') {
+              done({ fix: null, errorCode: code });
+            }
             return;
           }
           if (!pos) return;
@@ -511,15 +637,183 @@ async function resolveNativeCapacitorLocation(
         .catch((err) => done({ fix: null, errorCode: classifyNativeGeolocationError(err) }));
     });
     if (watchResult.fix) return watchResult;
-    return { fix: null, errorCode: watchResult.errorCode ?? lastError };
+    if (watchResult.errorCode) lastError = watchResult.errorCode;
   } catch (err) {
-    return { fix: null, errorCode: classifyNativeGeolocationError(err) };
+    lastError = classifyNativeGeolocationError(err);
+  }
+
+  // Step 3: Coarse/network fix fallback when online indoors
+  try {
+    const pos = await CapacitorGeolocation.getCurrentPosition({
+      enableHighAccuracy: false,
+      timeout: 8000,
+      maximumAge: 300_000,
+    });
+    const fix = formatPos(pos);
+    if (fix) return { fix };
+  } catch (err) {
+    const errCode = classifyNativeGeolocationError(err);
+    if (errCode === 'permission_denied') {
+      return { fix: null, errorCode: 'permission_denied' };
+    }
+    if (lastError !== 'timeout') {
+      lastError = errCode;
+    }
+  }
+
+  return { fix: null, errorCode: lastError };
+}
+
+/**
+ * Resolves location via WebView / Browser navigator.geolocation with active
+ * high-accuracy watchPosition fallback (critical when mobile WebViews reject
+ * single-shot getCurrentPosition offline with POSITION_UNAVAILABLE).
+ */
+export async function resolveBrowserGeolocation(options: {
+  highAccuracy: boolean;
+  timeoutMs: number;
+  forceFresh: boolean;
+  watchTimeoutMs?: number;
+  geolocationApi?: Pick<Geolocation, 'getCurrentPosition' | 'watchPosition' | 'clearWatch'>;
+}): Promise<{ fix: GeolocationFix | null; errorCode?: GeolocationErrorCode }> {
+  const geo =
+    options.geolocationApi ??
+    (typeof navigator !== 'undefined' ? navigator.geolocation : undefined);
+  if (!geo) return { fix: null, errorCode: 'unsupported' };
+
+  const mapBrowserErr = (err: unknown): GeolocationErrorCode => {
+    const code = (err as { code?: number })?.code;
+    if (code === 1) return 'permission_denied';
+    if (code === 3) return 'timeout';
+    return 'position_unavailable';
+  };
+
+  const requestSingle = (
+    enableHighAccuracy: boolean,
+    timeout: number,
+    maximumAge: number
+  ): Promise<GeolocationFix> =>
+    new Promise((resolve, reject) => {
+      geo.getCurrentPosition(
+        (pos) => {
+          const fix = normalizeFix(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, 'browser');
+          if (fix) {
+            resolve(fix);
+          } else {
+            reject({ code: 2 });
+          }
+        },
+        (err) => reject(err),
+        { enableHighAccuracy, timeout, maximumAge }
+      );
+    });
+
+  const requestWatch = (
+    enableHighAccuracy: boolean,
+    watchTimeoutMs: number
+  ): Promise<GeolocationFix> =>
+    new Promise((resolve, reject) => {
+      if (typeof geo.watchPosition !== 'function') {
+        reject({ code: 2 });
+        return;
+      }
+      let settled = false;
+      let watchId: number | null = null;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (watchId !== null && typeof geo.clearWatch === 'function') {
+          try {
+            geo.clearWatch(watchId);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject({ code: 3 });
+      }, watchTimeoutMs);
+
+      try {
+        watchId = geo.watchPosition(
+          (pos) => {
+            if (settled) return;
+            const fix = normalizeFix(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, 'browser');
+            if (fix) {
+              settled = true;
+              cleanup();
+              resolve(fix);
+            }
+          },
+          (err) => {
+            if (settled) return;
+            // Only abort watch immediately on explicit permission denial;
+            // transient POSITION_UNAVAILABLE while GPS satellites are acquiring should keep listening!
+            if (err && err.code === 1) {
+              settled = true;
+              cleanup();
+              reject(err);
+            }
+          },
+          { enableHighAccuracy, timeout: watchTimeoutMs, maximumAge: 60_000 }
+        );
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      }
+    });
+
+  let lastError: GeolocationErrorCode = 'position_unavailable';
+
+  // Step 1: Single-shot high-accuracy GPS fix
+  try {
+    const fix = await requestSingle(
+      options.highAccuracy,
+      Math.max(options.timeoutMs, 15_000),
+      options.forceFresh ? 0 : 60_000
+    );
+    return { fix };
+  } catch (err) {
+    lastError = mapBrowserErr(err);
+    if (lastError === 'permission_denied') {
+      return { fix: null, errorCode: 'permission_denied' };
+    }
+  }
+
+  // Step 2: Active high-accuracy watchPosition (wakes hardware GPS receiver offline)
+  try {
+    const fix = await requestWatch(true, options.watchTimeoutMs ?? 12_000);
+    return { fix };
+  } catch (err) {
+    const watchCode = mapBrowserErr(err);
+    if (watchCode === 'permission_denied') {
+      return { fix: null, errorCode: 'permission_denied' };
+    }
+    lastError = watchCode;
+  }
+
+  // Step 3: Coarse/network fallback (helps indoors when online)
+  try {
+    const fix = await requestSingle(false, 8000, 300_000);
+    return { fix };
+  } catch (err) {
+    const coarseCode = mapBrowserErr(err);
+    if (coarseCode === 'permission_denied') {
+      return { fix: null, errorCode: 'permission_denied' };
+    }
+    return { fix: null, errorCode: lastError === 'timeout' ? 'timeout' : coarseCode };
   }
 }
 
 /**
- * Resolves the user's real GPS position with explicit pre-check of permissions
- * and descriptive error classification across Capacitor native and Web browsers.
+ * Resolves the user's real GPS position with explicit pre-check of permissions,
+ * direct offline-capable Android LocationManager hardware access, active GPS watch
+ * fallback, and graceful offline cache fallback.
  */
 export async function detectUserLocationDetailed(options?: {
   highAccuracy?: boolean;
@@ -528,12 +822,15 @@ export async function detectUserLocationDetailed(options?: {
   useCache?: boolean;
   cacheTtlMs?: number;
   requestPermission?: boolean;
+  allowStaleOfflineFallback?: boolean;
+  geolocationApi?: Pick<Geolocation, 'getCurrentPosition' | 'watchPosition' | 'clearWatch'>;
 }): Promise<GeolocationAttemptResult> {
   const highAccuracy = options?.highAccuracy ?? true;
-  const timeoutMs = options?.timeoutMs ?? 12000;
+  const timeoutMs = options?.timeoutMs ?? 20_000;
   const forceFresh = options?.forceFresh ?? false;
   const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_GPS_CACHE_TTL_MS;
   const requestPermission = options?.requestPermission ?? true;
+  const allowStaleOfflineFallback = options?.allowStaleOfflineFallback ?? true;
 
   if (isInsecureHttpContext()) {
     const desc = describeGeolocationError('insecure_context');
@@ -547,9 +844,11 @@ export async function detectUserLocationDetailed(options?: {
   }
 
   // Explicit permission check before initializing GPS triangulation
-  const permState = requestPermission
-    ? await ensureLocationPermission()
-    : await checkLocationPermission();
+  const permState = options?.geolocationApi
+    ? 'granted'
+    : requestPermission
+      ? await ensureLocationPermission()
+      : await checkLocationPermission();
 
   if (permState === 'unsupported') {
     const desc = describeGeolocationError('unsupported');
@@ -588,14 +887,69 @@ export async function detectUserLocationDetailed(options?: {
     }
   }
 
-  // 1. Native Capacitor Geolocation plugin (Android FusedLocation / iOS CoreLocation)
-  if (isCapacitorNative()) {
+  let bestErrorCode: GeolocationErrorCode = 'position_unavailable';
+
+  // 1. Direct Android hardware LocationManager (NativeGps) — bypasses GMS / IONGLOCController completely
+  if (isAndroidCapacitor() && !options?.geolocationApi) {
+    const directAttempt = await resolveAndroidDirectLocation(highAccuracy, timeoutMs, forceFresh);
+    if (directAttempt.fix) {
+      return { fix: directAttempt.fix, permissionState: 'granted' };
+    }
+    if (directAttempt.pluginAvailable) {
+      const code = directAttempt.errorCode ?? 'position_unavailable';
+      bestErrorCode = code;
+      if (code === 'permission_denied' || code === 'location_disabled') {
+        const desc = describeGeolocationError(code);
+        return {
+          fix: null,
+          errorCode: code,
+          errorTitle: desc.title,
+          errorDetail: desc.detail,
+          permissionState: code === 'permission_denied' ? 'denied' : permState,
+        };
+      }
+      // On Android, when NativeGps is active and timed out waiting for satellites offline,
+      // do NOT invoke @capacitor/geolocation (IONGLOCController/GMS) which can crash offline!
+      // Instead jump straight to WebView fallback or saved GPS cache below.
+    }
+  }
+
+  // 2. Capacitor Geolocation plugin (iOS or fallback when NativeGps plugin is not installed)
+  if (isCapacitorNative() && !isAndroidCapacitor() && !options?.geolocationApi) {
     const nativeAttempt = await resolveNativeCapacitorLocation(highAccuracy, timeoutMs, forceFresh);
     if (nativeAttempt.fix) {
       return { fix: nativeAttempt.fix, permissionState: 'granted' };
     }
     const errCode = nativeAttempt.errorCode ?? 'position_unavailable';
-    if (errCode === 'permission_denied') {
+    bestErrorCode = errCode;
+    if (errCode === 'permission_denied' || errCode === 'location_disabled') {
+      const desc = describeGeolocationError(errCode);
+      return {
+        fix: null,
+        errorCode: errCode,
+        errorTitle: desc.title,
+        errorDetail: desc.detail,
+        permissionState: errCode === 'permission_denied' ? 'denied' : permState,
+      };
+    }
+  }
+
+  // 3. Standard WebView / Browser Geolocation API (with high-accuracy watchPosition fallback)
+  const hasBrowserGeo = Boolean(
+    options?.geolocationApi || (typeof navigator !== 'undefined' && navigator.geolocation)
+  );
+  if (hasBrowserGeo) {
+    const browserAttempt = await resolveBrowserGeolocation({
+      highAccuracy,
+      timeoutMs: isAndroidCapacitor() ? 8000 : timeoutMs,
+      watchTimeoutMs: isAndroidCapacitor() ? 6000 : 12_000,
+      forceFresh,
+      geolocationApi: options?.geolocationApi,
+    });
+    if (browserAttempt.fix) {
+      return { fix: browserAttempt.fix, permissionState: 'granted' };
+    }
+    if (browserAttempt.errorCode === 'permission_denied') {
       const desc = describeGeolocationError('permission_denied');
       return {
         fix: null,
@@ -605,94 +959,36 @@ export async function detectUserLocationDetailed(options?: {
         permissionState: 'denied',
       };
     }
-    // Fall through to WebView Geolocation only if not explicitly denied
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      const desc = describeGeolocationError(errCode);
+    if (browserAttempt.errorCode && bestErrorCode !== 'timeout') {
+      bestErrorCode = browserAttempt.errorCode;
+    }
+  }
+
+  // 4. Graceful offline fallback: if we have a recent saved real GPS point (< 24h), use it instead of failing hard
+  if (allowStaleOfflineFallback) {
+    const saved = loadSavedGpsRecord();
+    if (saved && saved.ts > 0 && Date.now() - saved.ts <= OFFLINE_FALLBACK_CACHE_MAX_AGE_MS) {
       return {
-        fix: null,
-        errorCode: errCode,
-        errorTitle: desc.title,
-        errorDetail: desc.detail,
+        fix: {
+          coords: saved.coords,
+          accuracy_m: saved.accuracy_m,
+          source: 'cached',
+          timestamp: saved.ts,
+          isLastKnown: true,
+        },
         permissionState: permState,
+        usedOfflineCache: true,
       };
     }
   }
 
-  // 2. Standard WebView / Browser Geolocation API
-  if (typeof navigator !== 'undefined' && navigator.geolocation) {
-    const requestBrowserPos = (
-      enableHighAccuracy: boolean,
-      timeout: number,
-      maximumAge: number
-    ): Promise<GeolocationFix> =>
-      new Promise((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const coords: LatLng = {
-              lat: Number(pos.coords.latitude.toFixed(5)),
-              lng: Number(pos.coords.longitude.toFixed(5)),
-            };
-            const accuracy_m = typeof pos.coords.accuracy === 'number' ? Math.round(pos.coords.accuracy) : null;
-            saveGpsOrigin(coords, accuracy_m);
-            resolve({
-              coords,
-              accuracy_m,
-              source: 'browser',
-              timestamp: Date.now(),
-            });
-          },
-          (err) => reject(err),
-          { enableHighAccuracy, timeout, maximumAge }
-        );
-      });
-
-    const mapBrowserErr = (err: unknown): GeolocationErrorCode => {
-      const code = (err as { code?: number })?.code;
-      if (code === 1) return 'permission_denied';
-      if (code === 3) return 'timeout';
-      return 'position_unavailable';
-    };
-
-    try {
-      const fix = await requestBrowserPos(highAccuracy, timeoutMs, forceFresh ? 0 : 60_000);
-      return { fix, permissionState: 'granted' };
-    } catch (firstErr) {
-      const firstCode = mapBrowserErr(firstErr);
-      if (firstCode === 'permission_denied') {
-        const desc = describeGeolocationError('permission_denied');
-        return {
-          fix: null,
-          errorCode: 'permission_denied',
-          errorTitle: desc.title,
-          errorDetail: desc.detail,
-          permissionState: 'denied',
-        };
-      }
-      // Fallback to coarse/network fix when GPS satellites aren't locked indoors
-      try {
-        const fix = await requestBrowserPos(false, 8000, 180_000);
-        return { fix, permissionState: 'granted' };
-      } catch (secondErr) {
-        const finalCode = mapBrowserErr(secondErr);
-        const desc = describeGeolocationError(finalCode);
-        return {
-          fix: null,
-          errorCode: finalCode,
-          errorTitle: desc.title,
-          errorDetail: desc.detail,
-          permissionState: finalCode === 'permission_denied' ? 'denied' : permState,
-        };
-      }
-    }
-  }
-
-  const desc = describeGeolocationError('unsupported');
+  const desc = describeGeolocationError(bestErrorCode);
   return {
     fix: null,
-    errorCode: 'unsupported',
+    errorCode: bestErrorCode,
     errorTitle: desc.title,
     errorDetail: desc.detail,
-    permissionState: 'unsupported',
+    permissionState: permState,
   };
 }
 

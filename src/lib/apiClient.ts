@@ -26,6 +26,37 @@ export function isCapacitorNative(): boolean {
   return window.location.protocol === 'capacitor:' || window.location.protocol === 'file:';
 }
 
+export function isAndroidCapacitor(): boolean {
+  if (!isCapacitorNative()) return false;
+  if (typeof window === 'undefined') return false;
+  const cap = (window as unknown as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+  if (cap?.getPlatform?.() === 'android') return true;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  return /Android/i.test(ua);
+}
+
+/**
+ * Service Worker must ONLY run in web/PWA context.
+ * Inside Capacitor native WebView (Android/iOS), registering a SW interferes with
+ * WebViewAssetLoader and can crash the app shortly after offline launch.
+ */
+export function shouldRegisterServiceWorker(isNative = isCapacitorNative()): boolean {
+  return !isNative;
+}
+
+/**
+ * Returns true when `/api/v1/*` endpoints are actually reachable (browser web deployment
+ * or Capacitor app configured with explicit VITE_API_BASE_URL).
+ * Standalone offline Android APK without VITE_API_BASE_URL skips futile `/api/v1/*` fetches.
+ */
+export function hasRemoteBackendApi(
+  isNative = isCapacitorNative(),
+  apiBaseUrl = getApiBaseUrl()
+): boolean {
+  if (!isNative) return true;
+  return apiBaseUrl.trim().length > 0;
+}
+
 export function getRealtimeWsUrl(): string | null {
   if (typeof window === 'undefined') return null;
   const base = getApiBaseUrl();

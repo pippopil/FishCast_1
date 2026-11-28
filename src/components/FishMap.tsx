@@ -41,7 +41,11 @@ import type {
   WaterBody,
 } from '../lib/types';
 
-maplibregl.setWorkerUrl('/maplibre-gl-worker.mjs');
+try {
+  maplibregl.setWorkerUrl('/maplibre-gl-worker.mjs');
+} catch {
+  // Fallback to default bundled worker handling if setWorkerUrl fails in restricted WebView
+}
 
 let offlineTileProtocolReady = false;
 let globalMapOnlineFlag = true;
@@ -50,18 +54,41 @@ let globalMapOnlineFlag = true;
 const TRANSPARENT_TILE_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIAAAUAAeImBZsAAAAASUVORK5CYII=';
 
+let cachedTransparentTileBytes: Uint8Array | null = null;
 function getTransparentTileBuffer(): ArrayBuffer {
-  const binary = atob(TRANSPARENT_TILE_BASE64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+  if (!cachedTransparentTileBytes) {
+    const binary = atob(TRANSPARENT_TILE_BASE64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    cachedTransparentTileBytes = bytes;
   }
-  return bytes.buffer;
+  return cachedTransparentTileBytes.slice(0).buffer;
+}
+
+async function fetchOnlineTileOrTransparent(
+  url: string,
+  abortController: AbortController
+): Promise<{ data: ArrayBuffer }> {
+  if (!globalMapOnlineFlag || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return { data: getTransparentTileBuffer() };
+  }
+  try {
+    const res = await fetch(url, { signal: abortController.signal });
+    if (!res.ok) {
+      return { data: getTransparentTileBuffer() };
+    }
+    return { data: await res.arrayBuffer() };
+  } catch {
+    return { data: getTransparentTileBuffer() };
+  }
 }
 
 function ensureOfflineTileProtocol() {
   if (offlineTileProtocolReady) return;
   offlineTileProtocolReady = true;
+
   maplibregl.addProtocol('fishcast-tile', async (params, abortController) => {
     const rawPath = params.url.replace('fishcast-tile://', '');
     const osmUrl = `https://tile.openstreetmap.org/${rawPath}`;
@@ -89,19 +116,17 @@ function ensureOfflineTileProtocol() {
       }
     }
 
-    if (!globalMapOnlineFlag || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-      return { data: getTransparentTileBuffer() };
-    }
+    return fetchOnlineTileOrTransparent(osmUrl, abortController);
+  });
 
-    try {
-      const res = await fetch(osmUrl, { signal: abortController.signal });
-      if (!res.ok) {
-        return { data: getTransparentTileBuffer() };
-      }
-      return { data: await res.arrayBuffer() };
-    } catch {
-      return { data: getTransparentTileBuffer() };
-    }
+  maplibregl.addProtocol('fishcast-topo', async (params, abortController) => {
+    const rawPath = params.url.replace('fishcast-topo://', '');
+    return fetchOnlineTileOrTransparent(`https://tile.opentopomap.org/${rawPath}`, abortController);
+  });
+
+  maplibregl.addProtocol('fishcast-seamap', async (params, abortController) => {
+    const rawPath = params.url.replace('fishcast-seamap://', '');
+    return fetchOnlineTileOrTransparent(`https://tiles.openseamap.org/seamark/${rawPath}`, abortController);
   });
 }
 
@@ -173,14 +198,14 @@ function buildHydroStyle(baseStyle: 'scheme' | 'satellite'): maplibregl.StyleSpe
       },
       opentopo: {
         type: 'raster',
-        tiles: ['https://tile.opentopomap.org/{z}/{x}/{y}.png'],
+        tiles: ['fishcast-topo://{z}/{x}/{y}.png'],
         tileSize: 256,
         maxzoom: 17,
         attribution: '© OpenTopoMap (CC-BY-SA)',
       },
       openseamap: {
         type: 'raster',
-        tiles: ['https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png'],
+        tiles: ['fishcast-seamap://{z}/{x}/{y}.png'],
         tileSize: 256,
         maxzoom: 18,
         attribution: '© OpenSeaMap',
@@ -527,6 +552,18 @@ export const FishMap: React.FC<FishMapProps> = ({
 
     mapRef.current = map;
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+
+    // Swallow offline tile / transient network errors so MapLibre never emits uncaught errors
+    map.on('error', () => {
+      // Intentionally handled silently for offline resilience
+    });
+
+    const handleWebglContextLost = (ev: Event) => {
+      ev.preventDefault();
+      setWebglError(true);
+    };
+    const canvas = map.getCanvas();
+    canvas.addEventListener('webglcontextlost', handleWebglContextLost, false);
 
     const initLayers = () => {
       if (!map.getSource('water-bodies')) {
@@ -1078,7 +1115,16 @@ export const FishMap: React.FC<FishMapProps> = ({
     });
 
     return () => {
-      map.remove();
+      try {
+        canvas.removeEventListener('webglcontextlost', handleWebglContextLost, false);
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        map.remove();
+      } catch {
+        // Ignore map teardown errors on lost WebGL context
+      }
       mapRef.current = null;
     };
   }, []);

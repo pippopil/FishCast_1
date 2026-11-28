@@ -17,6 +17,7 @@ import {
   discoverOsmWaterBodiesDirect,
   fetchOpenMeteoWeatherDirect,
   getApiBaseUrl,
+  hasRemoteBackendApi,
   isCapacitorNative,
   searchWaterBodiesDirect,
 } from './lib/apiClient';
@@ -256,25 +257,38 @@ export default function App() {
     onNewDepthPoint: handleIncomingDepthPoint,
   });
 
+  const [alertsReady, setAlertsReady] = useState(false);
+
+  // Defer heavy cross-catalog alert scoring slightly so mobile first paint & map init finish smoothly without ANR/OOM
+  useEffect(() => {
+    const timer = setTimeout(() => setAlertsReady(true), 700);
+    return () => clearTimeout(timer);
+  }, []);
+
   // Hydrate persistent favorites, alert settings, alert history, offline regions, and GPX tracks
   useEffect(() => {
     let active = true;
     async function loadPreferences() {
-      const [favs, savedAlerts, savedHistory, savedRegions, savedGpxTracks] = await Promise.all([
-        offlineDb.getFavoriteIds(),
-        offlineDb.getAlertSettings(),
-        offlineDb.getAlertHistory(),
-        offlineDb.getOfflineRegions(),
-        offlineDb.getGpxTracks(),
-      ]);
-      if (!active) return;
-      setFavoriteIds(favs);
-      if (savedAlerts) setAlertSettings(savedAlerts);
-      setAlertHistory(savedHistory);
-      setOfflineRegions(savedRegions);
-      setGpxTracks(savedGpxTracks);
-      setNotificationPermission(getNotificationPermissionState());
-      setPrefsLoaded(true);
+      try {
+        const [favs, savedAlerts, savedHistory, savedRegions, savedGpxTracks] = await Promise.all([
+          offlineDb.getFavoriteIds().catch(() => [] as string[]),
+          offlineDb.getAlertSettings().catch(() => null),
+          offlineDb.getAlertHistory().catch(() => [] as BiteAlertLogEntry[]),
+          offlineDb.getOfflineRegions().catch(() => [] as OfflineMapRegion[]),
+          offlineDb.getGpxTracks().catch(() => [] as GpxRouteTrack[]),
+        ]);
+        if (!active) return;
+        setFavoriteIds(favs);
+        if (savedAlerts) setAlertSettings(savedAlerts);
+        setAlertHistory(savedHistory);
+        setOfflineRegions(savedRegions);
+        setGpxTracks(savedGpxTracks);
+        setNotificationPermission(getNotificationPermissionState());
+      } catch {
+        // Continue with defaults if IndexedDB is temporarily locked on mobile WebView
+      } finally {
+        if (active) setPrefsLoaded(true);
+      }
     }
     void loadPreferences();
     return () => {
@@ -282,160 +296,177 @@ export default function App() {
     };
   }, []);
 
-  // Initial bootstrap (network-first with IndexedDB & seed offline fallback)
+  // Initial bootstrap (network-first when remote backend exists, instant IndexedDB/seed offline fallback)
   useEffect(() => {
     let active = true;
+    async function hydrateOfflineOrStandalone(fetchDirectWeather: boolean) {
+      const [cachedWbs, cachedRef, cachedKnots, cachedKnotsMeta, cachedReports, cachedWeather, lastWb] =
+        await Promise.all([
+          offlineDb.getWaterBodies().catch(() => [] as WaterBody[]),
+          offlineDb.getSpeciesAndKnots().catch(() => ({ species: [] as FishSpecies[], knots: [] as KnotGuide[] })),
+          offlineDb.getKnotsCache().catch(() => [] as KnotGuide[]),
+          offlineDb.getKnotsCacheMeta().catch(() => null),
+          offlineDb.getReportsCache().catch(() => [] as CatchReport[]),
+          offlineDb.getWeather().catch(() => null),
+          offlineDb.getLastOpenedWaterBody().catch(() => null),
+        ]);
+      if (!active) return;
+
+      const wbs = cachedWbs.length > 0 ? cachedWbs : SEED_WATER_BODIES;
+      const sp = mergeSpeciesCatalog(cachedRef.species, SEED_SPECIES);
+      const kn =
+        cachedKnots.length > 0
+          ? cachedKnots
+          : cachedRef.knots.length > 0
+            ? cachedRef.knots
+            : SEED_KNOTS;
+      const reps = cachedReports.length > 0 ? cachedReports : SEED_REPORTS;
+      const initialWx = cachedWeather ?? buildFallbackWeather(DEFAULT_ORIGIN.lat, DEFAULT_ORIGIN.lng);
+
+      setWaterBodies(wbs);
+      setSpeciesList(sp);
+      setKnotsList(kn);
+      setReports(reps);
+      setWeather(initialWx);
+
+      if (cachedKnotsMeta) {
+        setKnotsCacheMeta(cachedKnotsMeta);
+      } else {
+        const savedMeta = await offlineDb.saveKnotsCache(kn).catch(() => null);
+        if (active && savedMeta) setKnotsCacheMeta(savedMeta);
+      }
+
+      if (lastWb) {
+        setSelectedWaterBody(lastWb.water_body);
+        setDepthPoints(lastWb.depth_points);
+        setAnalysis(lastWb.analysis);
+        if (lastWb.forecast) setForecast(lastWb.forecast);
+      } else if (wbs.length > 0) {
+        setSelectedWaterBody((prev) => prev ?? wbs[0]);
+      }
+
+      // Persist seed/merged data safely without crashing if storage quota is tight
+      void Promise.all([
+        offlineDb.saveWaterBodies(wbs),
+        offlineDb.saveSpeciesAndKnots(sp, kn),
+        offlineDb.saveReportsCache(reps),
+        offlineDb.saveWeather(initialWx),
+      ]).catch(() => undefined);
+
+      // In standalone online APK, refresh weather directly from Open-Meteo in background
+      if (fetchDirectWeather && isOnline) {
+        const directWx = await fetchOpenMeteoWeatherDirect(DEFAULT_ORIGIN.lat, DEFAULT_ORIGIN.lng).catch(() => null);
+        if (active && directWx) {
+          setWeather(directWx);
+          void offlineDb.saveWeather(directWx).catch(() => undefined);
+        }
+      }
+    }
+
     async function bootstrap() {
-      const storedSeedVersion = await offlineDb.getSeedVersion();
-      if (storedSeedVersion !== SEED_DATA_VERSION) {
-        await offlineDb.clearStaleSeedCaches();
-        await offlineDb.setSeedVersion(SEED_DATA_VERSION);
-      }
-
-      const existingQueue = await offlineDb.getQueue();
-      if (active) setSyncQueue(existingQueue);
-
-      if (!isOnline) {
-        const [cachedWbs, cachedRef, cachedKnots, cachedKnotsMeta, cachedReports, cachedWeather, lastWb] = await Promise.all([
-          offlineDb.getWaterBodies(),
-          offlineDb.getSpeciesAndKnots(),
-          offlineDb.getKnotsCache(),
-          offlineDb.getKnotsCacheMeta(),
-          offlineDb.getReportsCache(),
-          offlineDb.getWeather(),
-          offlineDb.getLastOpenedWaterBody(),
-        ]);
-        if (!active) return;
-        const wbs = cachedWbs.length > 0 ? cachedWbs : SEED_WATER_BODIES;
-        const sp = mergeSpeciesCatalog(cachedRef.species, SEED_SPECIES);
-        const kn = cachedKnots.length > 0 ? cachedKnots : cachedRef.knots.length > 0 ? cachedRef.knots : SEED_KNOTS;
-        const reps = cachedReports.length > 0 ? cachedReports : SEED_REPORTS;
-        setWaterBodies(wbs);
-        setSpeciesList(sp);
-        setKnotsList(kn);
-        setReports(reps);
-        setWeather(cachedWeather);
-        if (cachedKnotsMeta) {
-          setKnotsCacheMeta(cachedKnotsMeta);
-        } else {
-          const savedMeta = await offlineDb.saveKnotsCache(kn);
-          if (active) setKnotsCacheMeta(savedMeta);
-        }
-        if (lastWb) {
-          setSelectedWaterBody(lastWb.water_body);
-          setDepthPoints(lastWb.depth_points);
-          setAnalysis(lastWb.analysis);
-          if (lastWb.forecast) setForecast(lastWb.forecast);
-        } else if (wbs.length > 0) {
-          setSelectedWaterBody((prev) => prev ?? wbs[0]);
-        }
-        return;
-      }
-
-      // Stale-While-Revalidate for speciesList: serve IndexedDB cache immediately and force-revalidate on stable connection
-      const fetchFreshSpecies = async (): Promise<FishSpecies[]> => {
-        const res = await fetch(apiUrl(`/api/v1/species?v=${SEED_DATA_VERSION}`), { cache: 'no-store' });
-        if (!res.ok) throw new Error('Species fetch failed');
-        const json = (await res.json()) as { species?: FishSpecies[] };
-        return mergeSpeciesCatalog(Array.isArray(json.species) ? json.species : [], SEED_SPECIES);
-      };
-
-      const swrSpecies = await offlineDb.getSpeciesListSWR({
-        fetcher: fetchFreshSpecies,
-        fallback: SEED_SPECIES,
-        isOnline,
-        forceRevalidate: isOnline,
-        onRevalidated: (fresh) => {
-          if (active && fresh.length > 0) {
-            setSpeciesList(mergeSpeciesCatalog(fresh, SEED_SPECIES));
-          }
-        },
-      });
-      if (active && swrSpecies.species.length > 0) {
-        setSpeciesList(mergeSpeciesCatalog(swrSpecies.species, SEED_SPECIES));
-      }
-
       try {
-        const [wbRes, spRes, knotsRes, repRes, weatherRes, meRes] = await Promise.all([
-          fetch(apiUrl('/api/v1/water-bodies?include_unnamed=true')),
-          fetch(apiUrl(`/api/v1/species?v=${SEED_DATA_VERSION}`), { cache: 'no-store' }),
-          fetch(apiUrl('/api/v1/knots')),
-          fetch(apiUrl('/api/v1/reports')),
-          fetch(apiUrl(`/api/v1/weather?lat=${DEFAULT_ORIGIN.lat}&lng=${DEFAULT_ORIGIN.lng}`)),
-          fetch(apiUrl('/api/v1/auth/me')),
-        ]);
-
-        const [wbJson, spJson, knotsJson, repJson, weatherJson, meJson] = await Promise.all([
-          wbRes.json(),
-          spRes.json(),
-          knotsRes.ok ? knotsRes.json() : Promise.resolve({ items: null }),
-          repRes.json(),
-          weatherRes.json(),
-          meRes.json(),
-        ]);
-
-        if (!active) return;
-        const wbs: WaterBody[] = wbJson.items ?? [];
-        const sp: FishSpecies[] = mergeSpeciesCatalog(
-          Array.isArray(spJson.species) ? spJson.species : [],
-          SEED_SPECIES
-        );
-        const kn: KnotGuide[] =
-          Array.isArray(knotsJson.items) && knotsJson.items.length > 0
-            ? knotsJson.items
-            : spJson.knots ?? [];
-        const reps: CatchReport[] = repJson.items ?? [];
-
-        setWaterBodies(wbs);
-        setSpeciesList(sp);
-        setKnotsList(kn);
-        setReports(reps);
-        setWeather(weatherJson.weather ?? null);
-        setUser(meJson.user ?? null);
-
-        if (wbs.length > 0) {
-          setSelectedWaterBody((prev) =>
-            prev ? wbs.find((w) => w.id === prev.id) ?? wbs[0] : wbs[0]
-          );
+        const storedSeedVersion = await offlineDb.getSeedVersion().catch(() => 0);
+        if (storedSeedVersion !== SEED_DATA_VERSION) {
+          await offlineDb.clearStaleSeedCaches().catch(() => undefined);
+          await offlineDb.setSeedVersion(SEED_DATA_VERSION).catch(() => undefined);
         }
 
-        const [, knotsMeta] = await Promise.all([
-          offlineDb.saveWaterBodies(wbs),
-          offlineDb.saveSpeciesAndKnots(sp, kn),
-          offlineDb.saveReportsCache(reps),
-          weatherJson.weather ? offlineDb.saveWeather(weatherJson.weather) : Promise.resolve(),
-        ]);
-        if (active) setKnotsCacheMeta(knotsMeta);
+        const existingQueue = await offlineDb.getQueue().catch(() => [] as SyncQueueItem[]);
+        if (active) setSyncQueue(existingQueue);
+
+        const canUseBackend = isOnline && hasRemoteBackendApi();
+        if (!canUseBackend) {
+          await hydrateOfflineOrStandalone(isOnline);
+          return;
+        }
+
+        // Stale-While-Revalidate for speciesList: serve IndexedDB cache immediately and force-revalidate on stable connection
+        const fetchFreshSpecies = async (): Promise<FishSpecies[]> => {
+          const res = await fetch(apiUrl(`/api/v1/species?v=${SEED_DATA_VERSION}`), { cache: 'no-store' });
+          if (!res.ok) throw new Error('Species fetch failed');
+          const json = (await res.json()) as { species?: FishSpecies[] };
+          return mergeSpeciesCatalog(Array.isArray(json.species) ? json.species : [], SEED_SPECIES);
+        };
+
+        const swrSpecies = await offlineDb
+          .getSpeciesListSWR({
+            fetcher: fetchFreshSpecies,
+            fallback: SEED_SPECIES,
+            isOnline,
+            forceRevalidate: isOnline,
+            onRevalidated: (fresh) => {
+              if (active && fresh.length > 0) {
+                setSpeciesList(mergeSpeciesCatalog(fresh, SEED_SPECIES));
+              }
+            },
+          })
+          .catch(() => ({ species: SEED_SPECIES, source: 'fallback' as const, revalidating: false }));
+        if (active && swrSpecies.species.length > 0) {
+          setSpeciesList(mergeSpeciesCatalog(swrSpecies.species, SEED_SPECIES));
+        }
+
+        try {
+          const [wbRes, spRes, knotsRes, repRes, weatherRes, meRes] = await Promise.all([
+            fetch(apiUrl('/api/v1/water-bodies?include_unnamed=true')),
+            fetch(apiUrl(`/api/v1/species?v=${SEED_DATA_VERSION}`), { cache: 'no-store' }),
+            fetch(apiUrl('/api/v1/knots')),
+            fetch(apiUrl('/api/v1/reports')),
+            fetch(apiUrl(`/api/v1/weather?lat=${DEFAULT_ORIGIN.lat}&lng=${DEFAULT_ORIGIN.lng}`)),
+            fetch(apiUrl('/api/v1/auth/me')),
+          ]);
+
+          const [wbJson, spJson, knotsJson, repJson, weatherJson, meJson] = await Promise.all([
+            wbRes.json(),
+            spRes.json(),
+            knotsRes.ok ? knotsRes.json() : Promise.resolve({ items: null }),
+            repRes.json(),
+            weatherRes.json(),
+            meRes.json(),
+          ]);
+
+          if (!active) return;
+          const wbs: WaterBody[] = wbJson.items ?? [];
+          const sp: FishSpecies[] = mergeSpeciesCatalog(
+            Array.isArray(spJson.species) ? spJson.species : [],
+            SEED_SPECIES
+          );
+          const kn: KnotGuide[] =
+            Array.isArray(knotsJson.items) && knotsJson.items.length > 0
+              ? knotsJson.items
+              : spJson.knots ?? [];
+          const reps: CatchReport[] = repJson.items ?? [];
+
+          setWaterBodies(wbs);
+          setSpeciesList(sp);
+          setKnotsList(kn);
+          setReports(reps);
+          setWeather(weatherJson.weather ?? null);
+          setUser(meJson.user ?? null);
+
+          if (wbs.length > 0) {
+            setSelectedWaterBody((prev) =>
+              prev ? wbs.find((w) => w.id === prev.id) ?? wbs[0] : wbs[0]
+            );
+          }
+
+          const [, knotsMeta] = await Promise.all([
+            offlineDb.saveWaterBodies(wbs),
+            offlineDb.saveSpeciesAndKnots(sp, kn),
+            offlineDb.saveReportsCache(reps),
+            weatherJson.weather ? offlineDb.saveWeather(weatherJson.weather) : Promise.resolve(),
+          ]);
+          if (active) setKnotsCacheMeta(knotsMeta);
+        } catch {
+          await hydrateOfflineOrStandalone(isOnline);
+        }
       } catch {
-        // Standalone Capacitor APK or unreachable server: use IndexedDB cache or embedded seed catalog
-        const [cachedWbs, cachedRef, cachedKnots, cachedReports, cachedWeather] = await Promise.all([
-          offlineDb.getWaterBodies(),
-          offlineDb.getSpeciesAndKnots(),
-          offlineDb.getKnotsCache(),
-          offlineDb.getReportsCache(),
-          offlineDb.getWeather(),
-        ]);
-        const wbs = cachedWbs.length > 0 ? cachedWbs : SEED_WATER_BODIES;
-        const sp = mergeSpeciesCatalog(cachedRef.species, SEED_SPECIES);
-        const kn = cachedKnots.length > 0 ? cachedKnots : cachedRef.knots.length > 0 ? cachedRef.knots : SEED_KNOTS;
-        const reps = cachedReports.length > 0 ? cachedReports : SEED_REPORTS;
-        const wx = cachedWeather ?? (await fetchOpenMeteoWeatherDirect(DEFAULT_ORIGIN.lat, DEFAULT_ORIGIN.lng));
-
-        if (!active) return;
-        setWaterBodies(wbs);
-        setSpeciesList(sp);
-        setKnotsList(kn);
-        setReports(reps);
-        setWeather(wx);
-        setSelectedWaterBody((prev) => prev ?? wbs[0] ?? null);
-
-        const [, knotsMeta] = await Promise.all([
-          offlineDb.saveWaterBodies(wbs),
-          offlineDb.saveSpeciesAndKnots(sp, kn),
-          offlineDb.saveReportsCache(reps),
-          offlineDb.saveWeather(wx),
-        ]);
-        if (active) setKnotsCacheMeta(knotsMeta);
+        // Ultimate safety net: keep embedded seed data active so the app never crashes offline
+        if (active) {
+          setWaterBodies((prev) => (prev.length > 0 ? prev : SEED_WATER_BODIES));
+          setSpeciesList((prev) => (prev.length > 0 ? prev : SEED_SPECIES));
+          setKnotsList((prev) => (prev.length > 0 ? prev : SEED_KNOTS));
+          setReports((prev) => (prev.length > 0 ? prev : SEED_REPORTS));
+        }
       }
     }
     void bootstrap();
@@ -505,7 +536,7 @@ export default function App() {
       setNearbyItems(filtered);
     };
 
-    if (!isOnline) {
+    if (!isOnline || !hasRemoteBackendApi()) {
       computeLocalNearby();
       return;
     }
@@ -545,18 +576,18 @@ export default function App() {
 
   // Fetch filtered reports
   useEffect(() => {
-    if (!isOnline) return;
+    if (!isOnline || !hasRemoteBackendApi()) return;
     const params = new URLSearchParams();
     if (reportSpeciesFilter !== 'all') params.set('species', reportSpeciesFilter);
     if (reportSinceFilter !== 'all') params.set('since', reportSinceFilter);
     if (verifiedOnly) params.set('verified_only', 'true');
 
-    fetch(`/api/v1/reports?${params.toString()}`)
+    fetch(apiUrl(`/api/v1/reports?${params.toString()}`))
       .then((r) => r.json())
       .then((json: { items?: CatchReport[] }) => {
         if (json.items) {
           setReports(json.items);
-          void offlineDb.saveReportsCache(json.items);
+          void offlineDb.saveReportsCache(json.items).catch(() => undefined);
         }
       })
       .catch(() => {});
@@ -570,13 +601,83 @@ export default function App() {
     setPickedCoords(null);
     setRouteResult(null);
 
+    async function computeAndApplyLocalDetails(allowOnlineWeather: boolean) {
+      const pts = SEED_BATHYMETRY_POINTS.filter((p) => p.water_body_id === wb.id);
+      const an = analyzeWaterBody({
+        waterBody: wb,
+        crowdReportCount: reports.filter((r) => r.water_body_id === wb.id && r.outcome !== 'no_bite').length,
+      });
+      const cachedWx = await offlineDb.getWeather().catch(() => null);
+      const wx =
+        (allowOnlineWeather ? await fetchOpenMeteoWeatherDirect(wb.center.lat, wb.center.lng).catch(() => null) : null) ??
+        cachedWx ??
+        buildFallbackWeather(wb.center.lat, wb.center.lng);
+      const sp = speciesList.find((s) => s.id === selectedFishId) ?? SEED_SPECIES[0];
+      const nowDate = new Date();
+      const slots = computeFIndexForecast({
+        species: sp,
+        weather: wx,
+        baseDate: nowDate,
+        waterBody: wb,
+        reports,
+      });
+      const meta = buildBiteForecastMetadata({
+        weather: wx,
+        species: sp,
+        waterBody: wb,
+        reports,
+        baseDate: nowDate,
+      });
+      const fc: BiteForecastResponse = {
+        lat: wb.center.lat,
+        lng: wb.center.lng,
+        fish_id: sp.id,
+        fish_name: sp.name,
+        water_body_id: wb.id,
+        source: 'open-meteo-fallback',
+        cached: !allowOnlineWeather,
+        disclaimer: allowOnlineWeather
+          ? 'Автономный вероятностный расчёт F-Индекса по почасовым данным Open-Meteo, параметрам водоёма и локальным отчётам.'
+          : 'Офлайн-расчёт F-Индекса по локальному кэшу погоды, параметрам водоёма и сохранённым отчётам.',
+        slots,
+        ...meta,
+      };
+      if (!active) return;
+      setDepthPoints(pts);
+      setAnalysis(an);
+      setWeather(wx);
+      setForecast(fc);
+      void offlineDb
+        .saveLastOpenedWaterBody({
+          water_body: wb,
+          access_points: SEED_ACCESS_POINTS.filter((ap) => ap.water_body_id === wb.id),
+          depth_points: pts,
+          analysis: an,
+          forecast: fc,
+          cached_at: new Date().toISOString(),
+        })
+        .catch(() => undefined);
+    }
+
     async function loadDetails() {
       if (!isOnline) {
-        const cached = await offlineDb.getLastOpenedWaterBody(wb.id);
-        if (active && cached) {
+        const cached = await offlineDb.getLastOpenedWaterBody(wb.id).catch(() => null);
+        if (active && cached && cached.forecast && cached.forecast.fish_id === selectedFishId) {
           setDepthPoints(cached.depth_points);
           setAnalysis(cached.analysis);
-          if (cached.forecast) setForecast(cached.forecast);
+          setForecast(cached.forecast);
+          return;
+        }
+        await computeAndApplyLocalDetails(false);
+        return;
+      }
+
+      if (!hasRemoteBackendApi()) {
+        setForecastLoading(true);
+        try {
+          await computeAndApplyLocalDetails(true);
+        } finally {
+          if (active) setForecastLoading(false);
         }
         return;
       }
@@ -606,66 +707,18 @@ export default function App() {
         setForecast(forecastJson);
         if (weatherJson.weather) setWeather(weatherJson.weather);
 
-        await offlineDb.saveLastOpenedWaterBody({
-          water_body: wb,
-          access_points: detailJson.access_points ?? [],
-          depth_points: pts,
-          analysis: an,
-          forecast: forecastJson,
-          cached_at: new Date().toISOString(),
-        });
+        await offlineDb
+          .saveLastOpenedWaterBody({
+            water_body: wb,
+            access_points: detailJson.access_points ?? [],
+            depth_points: pts,
+            analysis: an,
+            forecast: forecastJson,
+            cached_at: new Date().toISOString(),
+          })
+          .catch(() => undefined);
       } catch {
-        // Standalone Capacitor APK fallback: compute local bathymetry, analysis, weather and F-Index
-        const pts = SEED_BATHYMETRY_POINTS.filter((p) => p.water_body_id === wb.id);
-        const an = analyzeWaterBody({
-          waterBody: wb,
-          crowdReportCount: reports.filter((r) => r.water_body_id === wb.id && r.outcome !== 'no_bite').length,
-        });
-        const wx =
-          (await fetchOpenMeteoWeatherDirect(wb.center.lat, wb.center.lng)) ??
-          buildFallbackWeather(wb.center.lat, wb.center.lng);
-        const sp = speciesList.find((s) => s.id === selectedFishId) ?? SEED_SPECIES[0];
-        const nowDate = new Date();
-        const slots = computeFIndexForecast({
-          species: sp,
-          weather: wx,
-          baseDate: nowDate,
-          waterBody: wb,
-          reports,
-        });
-        const meta = buildBiteForecastMetadata({
-          weather: wx,
-          species: sp,
-          waterBody: wb,
-          reports,
-          baseDate: nowDate,
-        });
-        const fc: BiteForecastResponse = {
-          lat: wb.center.lat,
-          lng: wb.center.lng,
-          fish_id: sp.id,
-          fish_name: sp.name,
-          water_body_id: wb.id,
-          source: 'open-meteo-fallback',
-          cached: false,
-          disclaimer:
-            'Автономный вероятностный расчёт F-Индекса по почасовым данным Open-Meteo, параметрам водоёма и локальным отчётам.',
-          slots,
-          ...meta,
-        };
-        if (!active) return;
-        setDepthPoints(pts);
-        setAnalysis(an);
-        setWeather(wx);
-        setForecast(fc);
-        await offlineDb.saveLastOpenedWaterBody({
-          water_body: wb,
-          access_points: SEED_ACCESS_POINTS.filter((ap) => ap.water_body_id === wb.id),
-          depth_points: pts,
-          analysis: an,
-          forecast: fc,
-          cached_at: new Date().toISOString(),
-        });
+        await computeAndApplyLocalDetails(isOnline);
       } finally {
         if (active) setForecastLoading(false);
       }
@@ -679,8 +732,8 @@ export default function App() {
 
   // Auto-flush IndexedDB sync_queue when connectivity returns (also callable via Sync Now button)
   const flushSyncQueue = useCallback(async () => {
-    if (!isOnline) return;
-    const items = await offlineDb.getQueue();
+    if (!isOnline || !hasRemoteBackendApi()) return;
+    const items = await offlineDb.getQueue().catch(() => [] as SyncQueueItem[]);
     if (items.length === 0) return;
 
     setSyncingQueue(true);
@@ -783,25 +836,42 @@ export default function App() {
     return filtered.filter((wb) => haversineMeters(userOrigin, wb.center) <= 100 * 1000).length;
   }, [waterBodies, userOrigin, selectedRegionId, majorOnly]);
 
+  // Cap mobile candidate set to nearest 40 water bodies (+ favorites) so startup scoring stays fast and low-memory
+  const scoringWaterBodies = useMemo(() => {
+    if (!isMobileDeviceContext() || waterBodies.length <= 40) return waterBodies;
+    const favSet = new Set(favoriteIds);
+    const prioritized = [...waterBodies]
+      .map((wb) => ({
+        wb,
+        dist: haversineMeters(userOrigin, wb.center),
+        isFav: favSet.has(wb.id),
+      }))
+      .sort((a, b) => (a.isFav === b.isFav ? a.dist - b.dist : a.isFav ? -1 : 1));
+    return prioritized.slice(0, 40).map((item) => item.wb);
+  }, [waterBodies, userOrigin, favoriteIds]);
+
   const goodBiteItems = useMemo(
     () =>
-      evaluateGoodBiteWaterBodies({
-        origin: userOrigin,
-        waterBodies,
-        speciesList,
-        weather: effectiveWeather,
-        reports,
-        baseDate: new Date(),
-        radiusKm: 100,
-        fishId: goodBiteSpeciesId,
-        dayLabel: goodBiteDay,
-        minFIndex: 66,
-        regionId: selectedRegionId,
-        majorOnly,
-      }),
+      alertsReady
+        ? evaluateGoodBiteWaterBodies({
+            origin: userOrigin,
+            waterBodies: scoringWaterBodies,
+            speciesList,
+            weather: effectiveWeather,
+            reports,
+            baseDate: new Date(),
+            radiusKm: 100,
+            fishId: goodBiteSpeciesId,
+            dayLabel: goodBiteDay,
+            minFIndex: 66,
+            regionId: selectedRegionId,
+            majorOnly,
+          })
+        : [],
     [
+      alertsReady,
       userOrigin,
-      waterBodies,
+      scoringWaterBodies,
       speciesList,
       effectiveWeather,
       reports,
@@ -814,19 +884,21 @@ export default function App() {
 
   const allScoredForAlerts = useMemo(
     () =>
-      evaluateGoodBiteWaterBodies({
-        origin: userOrigin,
-        waterBodies,
-        speciesList,
-        weather: effectiveWeather,
-        reports,
-        baseDate: new Date(),
-        radiusKm: 1000,
-        fishId: 'all',
-        dayLabel: 'Сегодня',
-        minFIndex: 0,
-      }),
-    [userOrigin, waterBodies, speciesList, effectiveWeather, reports]
+      alertsReady
+        ? evaluateGoodBiteWaterBodies({
+            origin: userOrigin,
+            waterBodies: scoringWaterBodies,
+            speciesList,
+            weather: effectiveWeather,
+            reports,
+            baseDate: new Date(),
+            radiusKm: 1000,
+            fishId: 'all',
+            dayLabel: 'Сегодня',
+            minFIndex: 0,
+          })
+        : [],
+    [alertsReady, userOrigin, scoringWaterBodies, speciesList, effectiveWeather, reports]
   );
 
   const goodBiteById = useMemo(() => {
@@ -1769,21 +1841,32 @@ export default function App() {
 
       // Refresh live weather for the user's real GPS point
       if (isOnline) {
-        fetch(apiUrl(`/api/v1/weather?lat=${coords.lat}&lng=${coords.lng}`))
-          .then((r) => (r.ok ? r.json() : null))
-          .then((wxJson: { weather?: WeatherSnapshot } | null) => {
-            if (wxJson?.weather) {
-              setWeather(wxJson.weather);
-              void offlineDb.saveWeather(wxJson.weather);
-            }
-          })
-          .catch(async () => {
-            const directWx = await fetchOpenMeteoWeatherDirect(coords.lat, coords.lng);
-            if (directWx) {
-              setWeather(directWx);
-              void offlineDb.saveWeather(directWx);
-            }
-          });
+        if (hasRemoteBackendApi()) {
+          fetch(apiUrl(`/api/v1/weather?lat=${coords.lat}&lng=${coords.lng}`))
+            .then((r) => (r.ok ? r.json() : null))
+            .then((wxJson: { weather?: WeatherSnapshot } | null) => {
+              if (wxJson?.weather) {
+                setWeather(wxJson.weather);
+                void offlineDb.saveWeather(wxJson.weather).catch(() => undefined);
+              }
+            })
+            .catch(async () => {
+              const directWx = await fetchOpenMeteoWeatherDirect(coords.lat, coords.lng).catch(() => null);
+              if (directWx) {
+                setWeather(directWx);
+                void offlineDb.saveWeather(directWx).catch(() => undefined);
+              }
+            });
+        } else {
+          void fetchOpenMeteoWeatherDirect(coords.lat, coords.lng)
+            .then((directWx) => {
+              if (directWx) {
+                setWeather(directWx);
+                void offlineDb.saveWeather(directWx).catch(() => undefined);
+              }
+            })
+            .catch(() => undefined);
+        }
       }
 
       const nearbyLocal = waterBodiesRef.current
@@ -1841,9 +1924,10 @@ export default function App() {
 
         const attempt = await detectUserLocationDetailed({
           highAccuracy: true,
-          timeoutMs: 12000,
+          timeoutMs: 22_000,
           forceFresh: true,
           requestPermission: false,
+          allowStaleOfflineFallback: !isOnline,
         });
 
         if (!attempt.fix) {
@@ -1865,75 +1949,101 @@ export default function App() {
           timestamp: fix.timestamp,
         });
         await applyLocatedOrigin(filtered.coords, {
-          forceDiscover: true,
-          silentToast: fix.accuracy_m !== null,
+          forceDiscover: isOnline,
+          silentToast: true,
         });
-        if (fix.accuracy_m !== null) {
+        if (attempt.usedOfflineCache || fix.isLastKnown) {
+          showToast(
+            `Использована последняя точка GPS${fix.accuracy_m !== null ? ` (±${fix.accuracy_m} м)` : ''}. Для обновления выйдите на открытое небо.`
+          );
+        } else if (fix.accuracy_m !== null) {
           showToast(
             `GPS обновлён (±${fix.accuracy_m} м)${filtered.smoothed ? ' · сглажен дрейф' : ''}.`
           );
+        } else {
+          showToast('Координаты GPS обновлены.');
         }
       } finally {
         setLocatingGps(false);
       }
     })();
-  }, [applyLocatedOrigin, showToast]);
+  }, [applyLocatedOrigin, isOnline, showToast]);
 
-  // Mobile / Capacitor startup: explicitly check permission first, then locate user GPS point
+  // Mobile / Capacitor startup: defer slightly so UI + MapLibre mount cleanly, then locate user GPS point
   useEffect(() => {
     if (mobileGpsBootstrappedRef.current) return;
     if (!isMobileDeviceContext()) return;
     mobileGpsBootstrappedRef.current = true;
 
     let active = true;
-    void (async () => {
-      const perm = await checkLocationPermission();
-      if (!active) return;
-      if (perm === 'unsupported') return;
-      if (perm === 'denied') {
-        const desc = describeGeolocationError('permission_denied');
-        setLocationError({ code: 'permission_denied', title: desc.title, detail: desc.detail });
-        return;
-      }
+    const startupTimer = setTimeout(() => {
+      void (async () => {
+        try {
+          const perm = await checkLocationPermission();
+          if (!active) return;
+          if (perm === 'unsupported') return;
+          if (perm === 'denied') {
+            const desc = describeGeolocationError('permission_denied');
+            setLocationError({ code: 'permission_denied', title: desc.title, detail: desc.detail });
+            return;
+          }
 
-      const resolvedPerm = perm === 'granted' ? 'granted' : await ensureLocationPermission();
-      if (!active) return;
-      if (resolvedPerm === 'denied') {
-        const desc = describeGeolocationError('permission_denied');
-        setLocationError({ code: 'permission_denied', title: desc.title, detail: desc.detail });
-        return;
-      }
+          const resolvedPerm = perm === 'granted' ? 'granted' : await ensureLocationPermission();
+          if (!active) return;
+          if (resolvedPerm === 'denied') {
+            const desc = describeGeolocationError('permission_denied');
+            setLocationError({ code: 'permission_denied', title: desc.title, detail: desc.detail });
+            return;
+          }
 
-      const attempt = await detectUserLocationDetailed({
-        highAccuracy: true,
-        useCache: true,
-        cacheTtlMs: 300_000,
-        requestPermission: false,
-      });
-      if (!active) return;
-      if (!attempt.fix) {
-        if (attempt.errorCode) {
-          const desc = describeGeolocationError(attempt.errorCode);
-          setLocationError({
-            code: attempt.errorCode,
-            title: attempt.errorTitle ?? desc.title,
-            detail: attempt.errorDetail ?? desc.detail,
+          const attempt = await detectUserLocationDetailed({
+            highAccuracy: true,
+            timeoutMs: 22_000,
+            useCache: true,
+            cacheTtlMs: 300_000,
+            requestPermission: false,
+            allowStaleOfflineFallback: true,
           });
+          if (!active) return;
+          if (!attempt.fix) {
+            // Only show error banner on startup for actionable states (denied/disabled);
+            // when offline cold-start satellite lock times out silently, don't alarm the user on launch
+            if (
+              attempt.errorCode &&
+              (attempt.errorCode === 'permission_denied' ||
+                attempt.errorCode === 'location_disabled' ||
+                navigator.onLine)
+            ) {
+              const desc = describeGeolocationError(attempt.errorCode);
+              setLocationError({
+                code: attempt.errorCode,
+                title: attempt.errorTitle ?? desc.title,
+                detail: attempt.errorDetail ?? desc.detail,
+              });
+            }
+            return;
+          }
+          setLocationError(null);
+          const fix = attempt.fix;
+          const filtered = gpsFilterRef.current.addPoint({
+            lat: fix.coords.lat,
+            lng: fix.coords.lng,
+            accuracy_m: fix.accuracy_m,
+            timestamp: fix.timestamp,
+          });
+          await applyLocatedOrigin(filtered.coords, {
+            silentToast: Boolean(attempt.usedOfflineCache || fix.isLastKnown),
+            forceDiscover: false,
+          });
+        } catch {
+          // Never allow startup GPS probe to throw unhandled rejection on mobile WebView
         }
-        return;
-      }
-      setLocationError(null);
-      const fix = attempt.fix;
-      const filtered = gpsFilterRef.current.addPoint({
-        lat: fix.coords.lat,
-        lng: fix.coords.lng,
-        accuracy_m: fix.accuracy_m,
-        timestamp: fix.timestamp,
-      });
-      await applyLocatedOrigin(filtered.coords, { silentToast: false, forceDiscover: false });
-    })();
+      })();
+    }, 900);
+
     return () => {
       active = false;
+      clearTimeout(startupTimer);
     };
   }, [applyLocatedOrigin]);
 

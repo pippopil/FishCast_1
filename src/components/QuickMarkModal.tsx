@@ -65,7 +65,7 @@ export const QuickMarkModal: React.FC<QuickMarkModalProps> = ({
     setGpsStatusNote(null);
     setLocating(true);
     try {
-      const fix = await detectUserLocation({ highAccuracy: true, timeoutMs: 10000, forceFresh: true });
+      const fix = await detectUserLocation({ highAccuracy: true, timeoutMs: 22_000, forceFresh: true });
       if (fix) {
         const snapped = snapPointToWaterShore(fix.coords, waterBodies, 30);
         setLatInput(snapped.coords.lat.toFixed(5));

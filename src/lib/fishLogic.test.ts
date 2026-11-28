@@ -2856,5 +2856,81 @@ test('mergeSpeciesCatalog upgrades stale 16-species cache to full 30-species cat
   assert.equal(mergedIds.has('forel'), true);
 });
 
+test('offline GPS fallback uses high-accuracy watchPosition when single-shot getCurrentPosition fails with POSITION_UNAVAILABLE', async () => {
+  const { describeGeolocationError, resolveBrowserGeolocation } = await import('./geolocation');
+
+  let watchCalledWithHighAccuracy = false;
+  let clearedWatchId: number | null = null;
+
+  const mockGeo: Pick<Geolocation, 'getCurrentPosition' | 'watchPosition' | 'clearWatch'> = {
+    getCurrentPosition(_ok, errCb) {
+      // Simulate offline WebView rejecting single-shot getCurrentPosition with POSITION_UNAVAILABLE (code 2)
+      errCb?.({
+        code: 2,
+        message: 'Position unavailable offline',
+        PERMISSION_DENIED: 1,
+        POSITION_UNAVAILABLE: 2,
+        TIMEOUT: 3,
+      } as GeolocationPositionError);
+    },
+    watchPosition(okCb, _errCb, opts) {
+      watchCalledWithHighAccuracy = Boolean(opts?.enableHighAccuracy);
+      setTimeout(() => {
+        okCb({
+          coords: {
+            latitude: 51.66321,
+            longitude: 35.26412,
+            accuracy: 14,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        } as GeolocationPosition);
+      }, 10);
+      return 42;
+    },
+    clearWatch(id) {
+      clearedWatchId = id;
+    },
+  };
+
+  const result = await resolveBrowserGeolocation({
+    highAccuracy: true,
+    timeoutMs: 1000,
+    watchTimeoutMs: 1500,
+    forceFresh: true,
+    geolocationApi: mockGeo,
+  });
+
+  assert.equal(watchCalledWithHighAccuracy, true, 'watchPosition must request enableHighAccuracy: true for hardware GPS');
+  assert.equal(clearedWatchId, 42, 'watchPosition must clear its watch listener after receiving a fix');
+  assert.ok(result.fix, 'Expected GPS fix delivered via high-accuracy watchPosition fallback');
+  assert.equal(result.fix!.coords.lat, 51.66321);
+  assert.equal(result.fix!.coords.lng, 35.26412);
+  assert.equal(result.fix!.accuracy_m, 14);
+
+  const disabledDesc = describeGeolocationError('location_disabled');
+  assert.ok(disabledDesc.title.includes('выключена'));
+});
+
+test('Capacitor native offline guards skip Service Worker and standalone APK local backend fetches', async () => {
+  const { hasRemoteBackendApi, shouldRegisterServiceWorker } = await import('./apiClient');
+
+  assert.equal(shouldRegisterServiceWorker(true), false, 'Service Worker must be skipped inside Capacitor native WebView');
+  assert.equal(shouldRegisterServiceWorker(false), true, 'Service Worker remains enabled for web PWA');
+
+  assert.equal(hasRemoteBackendApi(true, ''), false, 'Standalone Capacitor APK without API URL must skip /api/v1/* fetches');
+  assert.equal(
+    hasRemoteBackendApi(true, 'https://api.fishcast.ru'),
+    true,
+    'Capacitor APK with configured remote API URL should use backend'
+  );
+  assert.equal(hasRemoteBackendApi(false, ''), true, 'Web app should use same-origin /api/v1/* backend');
+});
+
 
 

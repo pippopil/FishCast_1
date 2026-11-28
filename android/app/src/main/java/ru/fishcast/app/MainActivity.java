@@ -11,7 +11,17 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(NativeGpsPlugin.class);
         super.onCreate(savedInstanceState);
+
+        // Ensure Android WebView geolocation API is enabled safely as secondary fallback
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().getSettings().setGeolocationEnabled(true);
+            }
+        } catch (Throwable ignored) {
+            // Never crash on vendor WebView quirks
+        }
 
         // Keep WebView safely inside system bars (status bar + Android 15/16 edge-to-edge bottom nav bar)
         WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
