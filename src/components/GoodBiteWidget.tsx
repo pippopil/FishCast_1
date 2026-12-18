@@ -427,10 +427,10 @@ export const GoodBiteWidget: React.FC<GoodBiteWidgetProps> = ({
 }) => {
   return (
     <>
-      {/* Tablet & Desktop (>= md / 768px): bottom-right floating widget or collapsed trigger */}
-      <div className="hidden md:block absolute bottom-3 right-3 z-10">
+      {/* Tablet & Desktop (>= md / 768px): bottom-right floating widget or collapsed trigger clear of attribution */}
+      <div className="hidden md:block absolute bottom-10 right-3 z-20">
         {expandedDesktop ? (
-          <div className="w-[324px] xl:w-[368px]">
+          <div className="w-[324px] xl:w-[356px]">
             <WidgetCardContent
               items={items}
               totalInRadius={totalInRadius}
@@ -472,23 +472,7 @@ export const GoodBiteWidget: React.FC<GoodBiteWidgetProps> = ({
         )}
       </div>
 
-      {/* Mobile (< md): compact trigger chip in top bar */}
-      <div className="md:hidden absolute left-[182px] top-3 z-10">
-        <button
-          type="button"
-          onClick={onOpenMobile}
-          data-testid="good-bite-trigger-mobile"
-          className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-teal-600/35 bg-white/95 px-2.5 py-2 text-xs font-semibold text-slate-900 shadow-sm backdrop-blur hover:bg-white dark:border-teal-500/40 dark:bg-slate-900/95 dark:text-slate-100 whitespace-nowrap"
-        >
-          <TrendingUp className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
-          <span>Клёв 100 км</span>
-          <span className="font-mono font-bold text-teal-700 dark:text-teal-400 tabular-nums">
-            ({items.length})
-          </span>
-        </button>
-      </div>
-
-      {/* Mobile (< md) Overlay Sheet */}
+      {/* Mobile (< md) Overlay Sheet (triggered from bottom thumb dock) */}
       {mobileOpen && (
         <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end bg-slate-950/45 p-3 pb-20 backdrop-blur-xs">
           <div className="w-full">

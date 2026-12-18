@@ -477,3 +477,78 @@ export interface GpxRouteTrack {
   imported_at: string;
 }
 
+export type ThemeMode = 'day' | 'glare' | 'night';
+
+export type WaypointKind = 'hole' | 'dropoff' | 'snag' | 'catch' | 'parking' | 'start';
+
+export interface LiveRecordingWaypoint {
+  id: string;
+  kind: WaypointKind;
+  label: string;
+  lat: number;
+  lng: number;
+  ele_m: number | null;
+  depth_m: number | null;
+  note: string;
+  created_at: string;
+}
+
+export interface LiveRecordingSession {
+  id: string;
+  name: string;
+  status: 'recording' | 'paused';
+  started_at: string;
+  paused_total_ms: number;
+  last_paused_at: string | null;
+  distance_m: number;
+  elevation_gain_m: number;
+  max_speed_kmh: number;
+  current_speed_kmh: number;
+  last_accuracy_m: number | null;
+  last_sample_at: string | null;
+  segments: [number, number][][]; // [lng, lat][]
+  points: GpxTrackPoint[];
+  waypoints: LiveRecordingWaypoint[];
+}
+
+export interface BathymetryZoneBand {
+  id: 'shallow' | 'slope' | 'deep';
+  label: string;
+  depth_range_label: string;
+  share_pct: number;
+  point_count: number;
+  role_note: string;
+}
+
+export interface BathymetryIntelligence {
+  water_body_id: string;
+  point_count: number;
+  min_depth_m: number;
+  max_depth_m: number;
+  avg_depth_m: number;
+  steepest_gradient_m_per_10m: number;
+  thermocline_depth_m: number | null;
+  thermocline_status: 'stratified' | 'mixing' | 'winter_inverse' | 'shallow_uniform';
+  thermocline_note: string;
+  target_depth_band_m: [number, number];
+  target_horizon_label: string;
+  depth_bands: BathymetryZoneBand[];
+  lure_weight_advice: string;
+  windward_relief_hint: string;
+  top_structure_highlights: string[];
+}
+
+export interface AiTacticalBrief {
+  source: 'gemini-ai' | 'local-hydro-ai';
+  generated_at: string;
+  species_id: string;
+  species_name: string;
+  summary: string;
+  target_depth_m: string;
+  thermocline_note: string;
+  top_zones: string[];
+  lure_tactic: string;
+  weather_risk: string;
+}
+
+

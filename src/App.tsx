@@ -9,6 +9,7 @@ import { DiaryAndProfile } from './components/DiaryAndProfile';
 import { QuickMarkModal } from './components/QuickMarkModal';
 import { GoodBiteWidget } from './components/GoodBiteWidget';
 import { BiteAlertsModal } from './components/BiteAlertsModal';
+import { LiveTrackDock } from './components/LiveTrackDock';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { useRealtimeReports } from './hooks/useRealtimeReports';
 import {
@@ -46,7 +47,9 @@ import {
   isMobileDeviceContext,
   loadSavedGpsOrigin,
   saveGpsOrigin,
+  startLiveLocationWatch,
   type GeolocationErrorCode,
+  type LiveGpsWatchHandle,
 } from './lib/geolocation';
 import { assessCrayfishPresence } from './data/crayfishData';
 import {
@@ -67,6 +70,15 @@ import {
   type OfflineDownloadProgress,
 } from './lib/offlineMapRegions';
 import { estimateZoomForBbox } from './lib/gpxParser';
+import {
+  WAYPOINT_KIND_META,
+  addRecordingWaypoint,
+  appendRecordingSample,
+  createRecordingSession,
+  finalizeRecordingSession,
+  pauseRecordingSession,
+  resumeRecordingSession,
+} from './lib/trackRecorder';
 import {
   SEED_ACCESS_POINTS,
   SEED_BATHYMETRY_POINTS,
@@ -89,6 +101,7 @@ import type {
   GpxRouteTrack,
   KnotGuide,
   LatLng,
+  LiveRecordingSession,
   MapBbox,
   NearbyWaterBody,
   OfflineMapRegion,
@@ -96,16 +109,25 @@ import type {
   ReportVisibility,
   ReportWeatherVector,
   RouteMultiResult,
-  SyncQueueItem,
+  ThemeMode,
   UserProfile,
   WaterBody,
   WaterBodyAnalysis,
   WaterBodyType,
+  WaypointKind,
   WeatherSnapshot,
 } from './lib/types';
 import { mergeSpeciesCatalog, offlineDb, type KnotsCacheMeta } from './utils/offlineDb';
 
 const DEFAULT_ORIGIN: LatLng = { lat: 55.975, lng: 36.825 };
+const DEFAULT_LOCAL_PROFILE: UserProfile = {
+  id: 'local-angler',
+  email: 'local@device',
+  nickname: 'Рыбак',
+  verified: true,
+  privacy_default: 'private',
+  created_at: '2026-01-01T00:00:00.000Z',
+};
 const DEFAULT_ALERT_SETTINGS: BiteAlertSettings = {
   enabled: true,
   threshold: 75,
@@ -114,9 +136,19 @@ const DEFAULT_ALERT_SETTINGS: BiteAlertSettings = {
   last_notified: {},
 };
 
+function readInitialThemeMode(): ThemeMode {
+  try {
+    const raw = localStorage.getItem('fishcast_theme_mode');
+    if (raw === 'day' || raw === 'glare' || raw === 'night') return raw;
+  } catch {
+    // ignore storage read errors
+  }
+  return 'day';
+}
+
 export default function App() {
   const { isOnline, manualOffline, setManualOffline } = useOnlineStatus();
-  const [darkMode, setDarkMode] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
   const [activeTab, setActiveTab] = useState<AppTab>('map');
 
   // Core data states (instant first-paint from seed data, refreshed from IndexedDB / API)
@@ -135,8 +167,7 @@ export default function App() {
   const [reconRunning, setReconRunning] = useState(false);
   const [routeResult, setRouteResult] = useState<RouteMultiResult | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [syncQueue, setSyncQueue] = useState<SyncQueueItem[]>([]);
+  const [user, setUser] = useState<UserProfile>(DEFAULT_LOCAL_PROFILE);
 
   // Filters & interactive controls
   const [selectedFishId, setSelectedFishId] = useState('pike');
@@ -196,7 +227,8 @@ export default function App() {
   const [userOrigin, setUserOrigin] = useState<LatLng>(() => loadSavedGpsOrigin() ?? DEFAULT_ORIGIN);
   const [usingRealGps, setUsingRealGps] = useState<boolean>(() => Boolean(loadSavedGpsOrigin()));
   const [locatingGps, setLocatingGps] = useState(false);
-  const [syncingQueue, setSyncingQueue] = useState(false);
+  const [recordingSession, setRecordingSession] = useState<LiveRecordingSession | null>(null);
+  const [layerMenuToggleSignal, setLayerMenuToggleSignal] = useState(0);
   const [locationError, setLocationError] = useState<{
     code: GeolocationErrorCode;
     title: string;
@@ -219,6 +251,8 @@ export default function App() {
   const alertDispatchLockRef = useRef<Set<string>>(new Set());
   const waterBodiesRef = useRef<WaterBody[]>(waterBodies);
   const mobileGpsBootstrappedRef = useRef(false);
+  const liveWatchRef = useRef<LiveGpsWatchHandle | null>(null);
+  const liveGpsFilterRef = useRef<GPSFilter>(new GPSFilter());
 
   useEffect(() => {
     waterBodiesRef.current = waterBodies;
@@ -229,10 +263,16 @@ export default function App() {
     setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 4000);
   }, []);
 
-  // Sync dark mode class on <html>
+  // Sync theme mode ('day' | 'glare' | 'night') on <html> + IndexedDB
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-  }, [darkMode]);
+    document.documentElement.dataset.theme = themeMode;
+    document.documentElement.classList.toggle('dark', themeMode === 'night');
+    void offlineDb.saveThemeMode(themeMode);
+  }, [themeMode]);
+
+  const handleCycleTheme = useCallback(() => {
+    setThemeMode((prev) => (prev === 'day' ? 'glare' : prev === 'glare' ? 'night' : 'day'));
+  }, []);
 
   // WebSocket realtime handler (idempotent by id & client_event_id)
   const handleIncomingReport = useCallback((incoming: CatchReport) => {
@@ -265,17 +305,29 @@ export default function App() {
     return () => clearTimeout(timer);
   }, []);
 
-  // Hydrate persistent favorites, alert settings, alert history, offline regions, and GPX tracks
+  // Hydrate persistent favorites, alert settings, local profile, live recording, and GPX tracks
   useEffect(() => {
     let active = true;
     async function loadPreferences() {
       try {
-        const [favs, savedAlerts, savedHistory, savedRegions, savedGpxTracks] = await Promise.all([
+        const [
+          favs,
+          savedAlerts,
+          savedHistory,
+          savedRegions,
+          savedGpxTracks,
+          savedProfile,
+          savedTheme,
+          savedRecording,
+        ] = await Promise.all([
           offlineDb.getFavoriteIds().catch(() => [] as string[]),
           offlineDb.getAlertSettings().catch(() => null),
           offlineDb.getAlertHistory().catch(() => [] as BiteAlertLogEntry[]),
           offlineDb.getOfflineRegions().catch(() => [] as OfflineMapRegion[]),
           offlineDb.getGpxTracks().catch(() => [] as GpxRouteTrack[]),
+          offlineDb.getLocalProfile().catch(() => null),
+          offlineDb.getThemeMode().catch(() => null),
+          offlineDb.getActiveRecording().catch(() => null),
         ]);
         if (!active) return;
         setFavoriteIds(favs);
@@ -283,6 +335,9 @@ export default function App() {
         setAlertHistory(savedHistory);
         setOfflineRegions(savedRegions);
         setGpxTracks(savedGpxTracks);
+        if (savedProfile) setUser(savedProfile);
+        if (savedTheme) setThemeMode(savedTheme);
+        if (savedRecording) setRecordingSession(savedRecording);
         setNotificationPermission(getNotificationPermissionState());
       } catch {
         // Continue with defaults if IndexedDB is temporarily locked on mobile WebView
@@ -371,9 +426,8 @@ export default function App() {
           await offlineDb.setSeedVersion(SEED_DATA_VERSION).catch(() => undefined);
         }
 
-        const existingQueue = await offlineDb.getQueue().catch(() => [] as SyncQueueItem[]);
-        if (active) setSyncQueue(existingQueue);
-
+        // Preserve any locally created reports/water bodies over remote resets
+        const localReports = await offlineDb.getReportsCache().catch(() => [] as CatchReport[]);
         const canUseBackend = isOnline && hasRemoteBackendApi();
         if (!canUseBackend) {
           await hydrateOfflineOrStandalone(isOnline);
@@ -406,26 +460,34 @@ export default function App() {
         }
 
         try {
-          const [wbRes, spRes, knotsRes, repRes, weatherRes, meRes] = await Promise.all([
+          const [wbRes, spRes, knotsRes, repRes, weatherRes] = await Promise.all([
             fetch(apiUrl('/api/v1/water-bodies?include_unnamed=true')),
             fetch(apiUrl(`/api/v1/species?v=${SEED_DATA_VERSION}`), { cache: 'no-store' }),
             fetch(apiUrl('/api/v1/knots')),
             fetch(apiUrl('/api/v1/reports')),
             fetch(apiUrl(`/api/v1/weather?lat=${DEFAULT_ORIGIN.lat}&lng=${DEFAULT_ORIGIN.lng}`)),
-            fetch(apiUrl('/api/v1/auth/me')),
           ]);
 
-          const [wbJson, spJson, knotsJson, repJson, weatherJson, meJson] = await Promise.all([
+          const [wbJson, spJson, knotsJson, repJson, weatherJson] = await Promise.all([
             wbRes.json(),
             spRes.json(),
             knotsRes.ok ? knotsRes.json() : Promise.resolve({ items: null }),
             repRes.json(),
             weatherRes.json(),
-            meRes.json(),
           ]);
 
           if (!active) return;
-          const wbs: WaterBody[] = wbJson.items ?? [];
+          const cachedWbs = await offlineDb.getWaterBodies().catch(() => [] as WaterBody[]);
+          const wbById = new Map<string, WaterBody>();
+          for (const w of wbJson.items ?? []) wbById.set(w.id, w);
+          for (const cw of cachedWbs) {
+            if (cw.source === 'user' || cw.verified_species?.length) {
+              const existing = wbById.get(cw.id);
+              wbById.set(cw.id, existing ? { ...existing, ...cw } : cw);
+            }
+          }
+          const wbs: WaterBody[] = Array.from(wbById.values());
+
           const sp: FishSpecies[] = mergeSpeciesCatalog(
             Array.isArray(spJson.species) ? spJson.species : [],
             SEED_SPECIES
@@ -434,14 +496,22 @@ export default function App() {
             Array.isArray(knotsJson.items) && knotsJson.items.length > 0
               ? knotsJson.items
               : spJson.knots ?? [];
-          const reps: CatchReport[] = repJson.items ?? [];
+
+          // Standalone-first merge for catch reports (local device records always preserved)
+          const repById = new Map<string, CatchReport>();
+          for (const r of localReports) repById.set(r.id, r);
+          for (const r of repJson.items ?? []) {
+            if (!repById.has(r.id)) repById.set(r.id, r);
+          }
+          const reps: CatchReport[] = Array.from(repById.values()).sort(
+            (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+          );
 
           setWaterBodies(wbs);
           setSpeciesList(sp);
           setKnotsList(kn);
           setReports(reps);
           setWeather(weatherJson.weather ?? null);
-          setUser(meJson.user ?? null);
 
           if (wbs.length > 0) {
             setSelectedWaterBody((prev) =>
@@ -601,8 +671,18 @@ export default function App() {
     setPickedCoords(null);
     setRouteResult(null);
 
+    async function mergeWaterBodyDepthPoints(basePts: BathymetryPoint[]): Promise<BathymetryPoint[]> {
+      const localPts = await offlineDb.getLocalDepthPoints(wb.id).catch(() => [] as BathymetryPoint[]);
+      if (localPts.length === 0) return basePts;
+      const byId = new Map<string, BathymetryPoint>();
+      for (const p of basePts) byId.set(p.id, p);
+      for (const p of localPts) byId.set(p.id, p);
+      return Array.from(byId.values());
+    }
+
     async function computeAndApplyLocalDetails(allowOnlineWeather: boolean) {
-      const pts = SEED_BATHYMETRY_POINTS.filter((p) => p.water_body_id === wb.id);
+      const basePts = SEED_BATHYMETRY_POINTS.filter((p) => p.water_body_id === wb.id);
+      const pts = await mergeWaterBodyDepthPoints(basePts);
       const an = analyzeWaterBody({
         waterBody: wb,
         crowdReportCount: reports.filter((r) => r.water_body_id === wb.id && r.outcome !== 'no_bite').length,
@@ -663,7 +743,9 @@ export default function App() {
       if (!isOnline) {
         const cached = await offlineDb.getLastOpenedWaterBody(wb.id).catch(() => null);
         if (active && cached && cached.forecast && cached.forecast.fish_id === selectedFishId) {
-          setDepthPoints(cached.depth_points);
+          const mergedPts = await mergeWaterBodyDepthPoints(cached.depth_points);
+          if (!active) return;
+          setDepthPoints(mergedPts);
           setAnalysis(cached.analysis);
           setForecast(cached.forecast);
           return;
@@ -699,7 +781,8 @@ export default function App() {
           weatherRes.json(),
         ]);
         if (!active) return;
-        const pts: BathymetryPoint[] = detailJson.depth_points ?? [];
+        const pts = await mergeWaterBodyDepthPoints(detailJson.depth_points ?? []);
+        if (!active) return;
         const an: WaterBodyAnalysis =
           detailJson.analysis ?? analyzeWaterBody({ waterBody: wb, crowdReportCount: 0 });
         setDepthPoints(pts);
@@ -729,51 +812,6 @@ export default function App() {
       active = false;
     };
   }, [selectedWaterBody?.id, selectedFishId, isOnline, reports.length]);
-
-  // Auto-flush IndexedDB sync_queue when connectivity returns (also callable via Sync Now button)
-  const flushSyncQueue = useCallback(async () => {
-    if (!isOnline || !hasRemoteBackendApi()) return;
-    const items = await offlineDb.getQueue().catch(() => [] as SyncQueueItem[]);
-    if (items.length === 0) return;
-
-    setSyncingQueue(true);
-    try {
-      for (const item of items) {
-        try {
-          if (item.entity_type === 'report_create') {
-            const res = await fetch(apiUrl('/api/v1/reports'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(item.payload),
-            });
-            if (res.ok) {
-              const json = (await res.json()) as { report: CatchReport };
-              handleIncomingReport(json.report);
-              await offlineDb.removeQueueItem(item.local_id);
-            }
-          }
-        } catch {
-          await offlineDb.updateQueueItem({ ...item, retry_count: item.retry_count + 1 });
-        }
-      }
-
-      const remaining = await offlineDb.getQueue();
-      setSyncQueue(remaining);
-      if (remaining.length === 0) {
-        showToast('Офлайн-записи успешно синхронизированы с сервером.');
-      } else {
-        showToast(`В очереди осталось ${remaining.length} зап. — повторим при стабильном соединении.`);
-      }
-    } finally {
-      setSyncingQueue(false);
-    }
-  }, [isOnline, handleIncomingReport, showToast]);
-
-  useEffect(() => {
-    if (isOnline) {
-      void flushSyncQueue();
-    }
-  }, [isOnline, flushSyncQueue]);
 
   // Derived prospective zones & lure recommendations
   const prospectiveZones = useMemo(() => detectProspectiveZones(depthPoints), [depthPoints]);
@@ -1312,27 +1350,39 @@ export default function App() {
     const err = validateDepthPointInput(payload);
     if (err) return err;
 
-    try {
-      const res = await fetch(`/api/v1/water-bodies/${selectedWaterBody.id}/depth-points`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as { point?: BathymetryPoint; water_body?: WaterBody; error?: string };
-      if (!res.ok) return json.error ?? 'Не удалось сохранить глубину.';
-      if (json.point) {
-        handleIncomingDepthPoint(json.point);
-      }
-      if (json.water_body) {
-        const updatedWb = json.water_body;
-        setSelectedWaterBody((prev) => (prev?.id === updatedWb.id ? { ...prev, ...updatedWb } : prev));
-        setWaterBodies((prev) => prev.map((w) => (w.id === updatedWb.id ? { ...w, ...updatedWb } : w)));
-      }
-      setPickDepthMode(false);
-      return null;
-    } catch {
-      return 'Ошибка сети при сохранении точки глубины.';
-    }
+    const pt: BathymetryPoint = {
+      id: `bp-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      water_body_id: selectedWaterBody.id,
+      lat: payload.lat,
+      lng: payload.lng,
+      depth_m: Number(payload.depth_m.toFixed(1)),
+      source: payload.source,
+      user_id: user.id,
+      created_at: new Date().toISOString(),
+      confidence: 0.9,
+    };
+
+    await offlineDb.appendLocalDepthPoint(selectedWaterBody.id, pt);
+    handleIncomingDepthPoint(pt);
+    const nextDepths = [...depthPoints, pt];
+    const maxD = Number(Math.max(...nextDepths.map((x) => x.depth_m)).toFixed(1));
+    const avgD = Number((nextDepths.reduce((acc, x) => acc + x.depth_m, 0) / nextDepths.length).toFixed(1));
+    const wbPatch: Partial<WaterBody> = {
+      has_bathymetry: true,
+      max_depth_m: maxD,
+      avg_depth_m: avgD,
+      depth_source: 'sonar',
+    };
+
+    setSelectedWaterBody((prev) => (prev?.id === selectedWaterBody.id ? { ...prev, ...wbPatch } : prev));
+    setWaterBodies((prev) => {
+      const next = prev.map((w) => (w.id === selectedWaterBody.id ? { ...w, ...wbPatch } : w));
+      void offlineDb.saveWaterBodies(next);
+      return next;
+    });
+    setPickDepthMode(false);
+    showToast(`Промер ${pt.depth_m} м сохранён на устройстве.`);
+    return null;
   };
 
   const handleImportDepthPoints = async (
@@ -1341,73 +1391,42 @@ export default function App() {
     if (!selectedWaterBody) return { importedCount: 0, error: 'Сначала выберите водоём.' };
     if (points.length === 0) return { importedCount: 0, error: 'Нет точек для импорта.' };
 
-    const applyLocalFallback = () => {
-      const nowIso = new Date().toISOString();
-      const localPts: BathymetryPoint[] = points.map((p, idx) => ({
-        id: `bp-local-${Date.now()}-${idx}`,
-        water_body_id: selectedWaterBody.id,
-        lat: p.lat,
-        lng: p.lng,
-        depth_m: Number(p.depth_m.toFixed(1)),
-        source: 'sonar',
-        user_id: user?.id ?? 'guest',
-        created_at: nowIso,
-        confidence: 0.78,
-      }));
-      setDepthPoints((prev) => {
-        const next = [...prev, ...localPts];
-        const maxD = Number(Math.max(...next.map((x) => x.depth_m)).toFixed(1));
-        const avgD = Number((next.reduce((acc, x) => acc + x.depth_m, 0) / next.length).toFixed(1));
-        setSelectedWaterBody((wb) =>
-          wb && wb.id === selectedWaterBody.id
-            ? { ...wb, has_bathymetry: true, max_depth_m: maxD, avg_depth_m: avgD }
-            : wb
-        );
-        return next;
-      });
-      setLayers((prev) => ({ ...prev, contours: true }));
-      showToast(`Локально импортировано ${localPts.length} промеров эхолота — изобаты обновлены.`);
-      return { importedCount: localPts.length };
+    const nowIso = new Date().toISOString();
+    const localPts: BathymetryPoint[] = points.map((p, idx) => ({
+      id: `bp-local-${Date.now()}-${idx}`,
+      water_body_id: selectedWaterBody.id,
+      lat: p.lat,
+      lng: p.lng,
+      depth_m: Number(p.depth_m.toFixed(1)),
+      source: 'sonar',
+      user_id: user.id,
+      created_at: nowIso,
+      confidence: 0.85,
+    }));
+
+    const existingLocal = await offlineDb.getLocalDepthPoints(selectedWaterBody.id).catch(() => [] as BathymetryPoint[]);
+    const nextLocalAll = [...existingLocal, ...localPts];
+    await offlineDb.saveLocalDepthPoints(selectedWaterBody.id, nextLocalAll);
+
+    const nextAll = [...depthPoints, ...localPts];
+    setDepthPoints(nextAll);
+    const maxD = Number(Math.max(...nextAll.map((x) => x.depth_m)).toFixed(1));
+    const avgD = Number((nextAll.reduce((acc, x) => acc + x.depth_m, 0) / nextAll.length).toFixed(1));
+    const wbPatch: Partial<WaterBody> = {
+      has_bathymetry: true,
+      max_depth_m: maxD,
+      avg_depth_m: avgD,
+      depth_source: 'sonar',
     };
-
-    if (!isOnline) {
-      return applyLocalFallback();
-    }
-
-    try {
-      const res = await fetch(apiUrl(`/api/v1/water-bodies/${selectedWaterBody.id}/depth-points/import`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ points, source: 'sonar' }),
-      });
-      const json = (await res.json()) as {
-        imported_count?: number;
-        points?: BathymetryPoint[];
-        water_body?: WaterBody;
-        error?: string;
-      };
-      if (!res.ok) {
-        return { importedCount: 0, error: json.error ?? 'Не удалось импортировать промеры.' };
-      }
-      if (json.points && json.points.length > 0) {
-        setDepthPoints((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          const added = json.points!.filter((p) => !existingIds.has(p.id));
-          return [...prev, ...added];
-        });
-      }
-      if (json.water_body) {
-        const updatedWb = json.water_body;
-        setSelectedWaterBody((prev) => (prev?.id === updatedWb.id ? { ...prev, ...updatedWb } : prev));
-        setWaterBodies((prev) => prev.map((w) => (w.id === updatedWb.id ? { ...w, ...updatedWb } : w)));
-      }
-      setLayers((prev) => ({ ...prev, contours: true }));
-      const count = json.imported_count ?? json.points?.length ?? points.length;
-      showToast(`Импортировано ${count} промеров эхолота — изобаты построены автоматически.`);
-      return { importedCount: count };
-    } catch {
-      return applyLocalFallback();
-    }
+    setSelectedWaterBody((wb) => (wb && wb.id === selectedWaterBody.id ? { ...wb, ...wbPatch } : wb));
+    setWaterBodies((prev) => {
+      const next = prev.map((w) => (w.id === selectedWaterBody.id ? { ...w, ...wbPatch } : w));
+      void offlineDb.saveWaterBodies(next);
+      return next;
+    });
+    setLayers((prev) => ({ ...prev, contours: true }));
+    showToast(`На устройство импортировано ${localPts.length} промеров эхолота — изобаты обновлены.`);
+    return { importedCount: localPts.length };
   };
 
   const handleUploadHistoricMap = async (file: File): Promise<string | null> => {
@@ -1576,80 +1595,48 @@ export default function App() {
       created_at: nowDate.toISOString(),
     };
 
-    if (!isOnline) {
-      const localReport: CatchReport = {
-        id: `local-${clientEventId.slice(0, 8)}`,
-        client_event_id: clientEventId,
-        user_id: user?.id ?? 'guest-local',
-        author_nickname: user?.nickname ?? 'Вы (офлайн)',
-        author_verified: user?.verified ?? false,
-        water_body_id: wb?.id ?? null,
-        water_body_name: wb?.display_label ?? 'Точка на карте',
-        lat: Number(payload.lat),
-        lng: Number(payload.lng),
-        created_at: fullPayload.created_at,
-        updated_at: fullPayload.created_at,
-        fish_species_id: species?.id ?? payload.fish_species_id,
-        fish_species_name: species?.name ?? payload.fish_species_id,
-        outcome,
-        weight_kg: fullPayload.weight_kg,
-        length_cm: fullPayload.length_cm,
-        depth_m: payload.depth_m ?? null,
-        gps_accuracy_m: payload.gps_accuracy_m ?? null,
-        bait: payload.bait,
-        retrieve: payload.retrieve ?? '',
-        weather_summary: fullPayload.weather_summary,
-        weather_snapshot: weatherVector,
-        predicted_f_index: predictedFIndex,
-        photo_url: payload.photo_url,
-        notes: payload.notes,
-        visibility: payload.visibility,
-        source: payload.source,
-      };
-      handleIncomingReport(localReport);
+    const localReport: CatchReport = {
+      id: `local-${clientEventId.slice(0, 8)}`,
+      client_event_id: clientEventId,
+      user_id: user.id,
+      author_nickname: user.nickname,
+      author_verified: true,
+      water_body_id: wb?.id ?? null,
+      water_body_name: wb?.display_label ?? 'Точка на карте',
+      lat: Number(payload.lat),
+      lng: Number(payload.lng),
+      created_at: fullPayload.created_at,
+      updated_at: fullPayload.created_at,
+      fish_species_id: species?.id ?? payload.fish_species_id,
+      fish_species_name: species?.name ?? payload.fish_species_id,
+      outcome,
+      weight_kg: fullPayload.weight_kg,
+      length_cm: fullPayload.length_cm,
+      depth_m: payload.depth_m ?? null,
+      gps_accuracy_m: payload.gps_accuracy_m ?? null,
+      bait: payload.bait,
+      retrieve: payload.retrieve ?? '',
+      weather_summary: fullPayload.weather_summary,
+      weather_snapshot: weatherVector,
+      predicted_f_index: predictedFIndex,
+      photo_url: payload.photo_url,
+      notes: payload.notes,
+      visibility: payload.visibility,
+      source: payload.source,
+    };
 
-      const qItem: SyncQueueItem = {
-        local_id: clientEventId,
-        entity_type: 'report_create',
-        payload: fullPayload,
-        created_at: fullPayload.created_at,
-        retry_count: 0,
-        status: 'pending',
-      };
-      await offlineDb.enqueueOperation(qItem);
-      const q = await offlineDb.getQueue();
-      setSyncQueue(q);
-      showToast('Запись сохранена локально и добавлена в очередь синхронизации.');
-      return null;
-    }
+    const nextReports = [localReport, ...reports.filter((r) => r.id !== localReport.id)];
+    setReports(nextReports);
+    await offlineDb.saveReportsCache(nextReports);
 
-    try {
-      const res = await fetch('/api/v1/reports', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(fullPayload),
-      });
-      const json = (await res.json()) as { report?: CatchReport; water_body?: WaterBody | null; error?: string };
-      if (!res.ok) return json.error ?? 'Ошибка отправки отметки.';
-      if (json.report) {
-        handleIncomingReport(json.report);
-      }
-      if (json.water_body) {
-        const updatedWb = json.water_body;
-        setWaterBodies((prev) => prev.map((w) => (w.id === updatedWb.id ? { ...w, ...updatedWb } : w)));
-        setSelectedWaterBody((prev) => (prev?.id === updatedWb.id ? { ...prev, ...updatedWb } : prev));
-      }
-      showToast(
-        outcome === 'no_bite'
-          ? 'Отметка «Клёва не было» сохранена и учтена в калибровке прогноза.'
-          : payload.source === 'quick_mark'
-            ? 'Метка «Клюёт сейчас» отправлена и учтена в прогнозе!'
-            : 'Запись добавлена в дневник и учтена в калибровке прогноза.'
-      );
-      return null;
-    } catch {
-      return 'Ошибка сети при отправке.';
-    }
+    showToast(
+      outcome === 'no_bite'
+        ? 'Отметка «Клёва не было» сохранена локально и учтена в калибровке F.'
+        : payload.source === 'quick_mark'
+          ? 'Метка «Клюёт сейчас» сохранена на устройстве и учтена в прогнозе.'
+          : 'Запись добавлена в локальный дневник (IndexedDB).'
+    );
+    return null;
   };
 
   const handleAddWaterBody = async (payload: {
@@ -1659,23 +1646,43 @@ export default function App() {
     lng: number;
     area_ha: number;
   }): Promise<string | null> => {
-    try {
-      const res = await fetch('/api/v1/water-bodies', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as { water_body?: WaterBody; error?: string };
-      if (!res.ok) return json.error ?? 'Ошибка добавления водоёма.';
-      if (json.water_body) {
-        setWaterBodies((prev) => [...prev, json.water_body!]);
-        setSelectedWaterBody(json.water_body);
-        showToast('Водоём добавлен со статусом «непроверено» (ожидает модерации).');
-      }
-      return null;
-    } catch {
-      return 'Ошибка сети.';
-    }
+    const cleanName = payload.name?.trim() || null;
+    const dLat = 0.004;
+    const dLng = 0.007;
+    const localWb: WaterBody = {
+      id: `wb-local-${Date.now()}`,
+      name: cleanName,
+      display_label: cleanName ?? `Пользовательский водоём (${payload.lat.toFixed(3)}, ${payload.lng.toFixed(3)})`,
+      type: payload.type,
+      center: { lat: payload.lat, lng: payload.lng },
+      polygon: [
+        [payload.lng - dLng, payload.lat - dLat],
+        [payload.lng + dLng, payload.lat - dLat],
+        [payload.lng + dLng, payload.lat + dLat],
+        [payload.lng - dLng, payload.lat + dLat],
+        [payload.lng - dLng, payload.lat - dLat],
+      ],
+      area_ha: payload.area_ha,
+      source: 'user',
+      confidence: 1,
+      moderation_status: 'verified',
+      connected_to: null,
+      has_bathymetry: false,
+      max_depth_m: null,
+      avg_depth_m: null,
+      region: 'Добавлено вручную',
+      ndwi_stability: 'year_round',
+      vegetation_index: 'moderate',
+      water_clarity: 'moderate',
+    };
+    setWaterBodies((prev) => {
+      const next = [localWb, ...prev];
+      void offlineDb.saveWaterBodies(next);
+      return next;
+    });
+    setSelectedWaterBody(localWb);
+    showToast(`Водоём «${localWb.display_label}» сохранён локально на устройстве.`);
+    return null;
   };
 
   const handleDiscoverOsmWaterBodies = useCallback(
@@ -2117,131 +2124,228 @@ export default function App() {
         }
       };
 
-      if (!isOnline) {
-        applyLocalVerification();
-        showToast('Правка по видам рыб сохранена локально.');
-        return null;
-      }
-
-      try {
-        const res = await fetch(apiUrl(`/api/v1/water-bodies/${payload.waterBodyId}/species-verification`), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            species_id: payload.speciesId,
-            action: payload.action,
-            abundance: payload.abundance,
-            note: payload.note,
-          }),
-        });
-        const json = (await res.json()) as { water_body?: WaterBody; error?: string };
-        if (!res.ok) {
-          return json.error ?? 'Не удалось сохранить правку по видам рыб.';
-        }
-        if (json.water_body) {
-          const updated = json.water_body;
-          setWaterBodies((prev) => {
-            const next = prev.map((w) => (w.id === updated.id ? { ...w, ...updated } : w));
-            void offlineDb.saveWaterBodies(next);
-            return next;
-          });
-          setSelectedWaterBody((prev) => (prev?.id === updated.id ? { ...prev, ...updated } : prev));
-        }
-        showToast(
-          payload.action === 'confirm'
-            ? 'Подтверждение вида сохранено в базе водоёма.'
-            : 'Отметка об отсутствии вида учтена — база знаний обновлена.'
-        );
-        return null;
-      } catch {
-        applyLocalVerification();
-        showToast('Правка по видам рыб применена локально.');
-        return null;
-      }
+      applyLocalVerification();
+      showToast(
+        payload.action === 'confirm'
+          ? 'Подтверждение вида сохранено в локальной базе водоёма.'
+          : 'Отметка об отсутствии вида сохранена локально.'
+      );
+      return null;
     },
-    [isOnline, user, showToast]
+    [user, showToast]
   );
 
   const handleDeleteReport = async (id: string) => {
-    setReports((prev) => prev.filter((r) => r.id !== id));
-    if (isOnline && !id.startsWith('local-')) {
-      await fetch(`/api/v1/reports/${id}`, { method: 'DELETE' });
-    }
-  };
-
-  const handleAuthLogin = async (email: string, password: string): Promise<string | null> => {
-    try {
-      const res = await fetch('/api/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
-      const json = (await res.json()) as { user?: UserProfile; error?: string };
-      if (!res.ok) return json.error ?? 'Ошибка входа.';
-      setUser(json.user ?? null);
-      showToast(`Добро пожаловать, ${json.user?.nickname}!`);
-      return null;
-    } catch {
-      return 'Ошибка сети при авторизации.';
-    }
-  };
-
-  const handleAuthRegister = async (
-    email: string,
-    password: string,
-    nickname: string
-  ): Promise<string | null> => {
-    try {
-      const res = await fetch('/api/v1/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, nickname }),
-      });
-      const json = (await res.json()) as { user?: UserProfile; error?: string };
-      if (!res.ok) return json.error ?? 'Ошибка регистрации.';
-      setUser(json.user ?? null);
-      showToast(`Профиль ${json.user?.nickname} создан!`);
-      return null;
-    } catch {
-      return 'Ошибка сети при регистрации.';
-    }
-  };
-
-  const handleAuthLogout = async () => {
-    await fetch('/api/v1/auth/logout', { method: 'POST' });
-    setUser(null);
-  };
-
-  const handleUpdatePrivacy = async (privacy: ReportVisibility) => {
-    const res = await fetch('/api/v1/auth/profile', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ privacy_default: privacy }),
+    setReports((prev) => {
+      const next = prev.filter((r) => r.id !== id);
+      void offlineDb.saveReportsCache(next);
+      return next;
     });
-    const json = (await res.json()) as { user?: UserProfile };
-    if (json.user) setUser(json.user);
+  };
+
+  const handleUpdateLocalProfile = async (patch: {
+    nickname?: string;
+    privacy_default?: ReportVisibility;
+  }) => {
+    const updated: UserProfile = {
+      ...user,
+      ...(patch.nickname !== undefined ? { nickname: patch.nickname } : {}),
+      ...(patch.privacy_default !== undefined ? { privacy_default: patch.privacy_default } : {}),
+    };
+    setUser(updated);
+    await offlineDb.saveLocalProfile(updated);
+  };
+
+  const handleImportBackupData = async (payload: {
+    profile?: UserProfile | null;
+    theme_mode?: ThemeMode | null;
+    reports?: CatchReport[];
+    gpx_tracks?: GpxRouteTrack[];
+    water_bodies?: WaterBody[];
+    favorite_ids?: string[];
+    depth_points_by_wb?: Record<string, BathymetryPoint[]>;
+  }) => {
+    const res = await offlineDb.importAllLocalData(payload);
+    if (payload.profile) setUser(payload.profile);
+    if (payload.theme_mode) setThemeMode(payload.theme_mode);
+    const [nextReports, nextTracks, nextWbs, nextFavs] = await Promise.all([
+      offlineDb.getReportsCache(),
+      offlineDb.getGpxTracks(),
+      offlineDb.getWaterBodies(),
+      offlineDb.getFavoriteIds(),
+    ]);
+    if (nextReports.length > 0) setReports(nextReports);
+    setGpxTracks(nextTracks);
+    if (nextWbs.length > 0) setWaterBodies(nextWbs);
+    setFavoriteIds(nextFavs);
+    showToast('Резервная копия успешно восстановлена на устройстве.');
+    return res;
+  };
+
+  // --- Live In-App GPS Route Recording & Waypoints ---
+  const attachLiveGpsWatch = useCallback(() => {
+    liveWatchRef.current?.stop();
+    liveWatchRef.current = startLiveLocationWatch({
+      intervalMs: 3000,
+      onSample: (sample) => {
+        setUserOrigin({ lat: sample.lat, lng: sample.lng });
+        setUsingRealGps(true);
+        saveGpsOrigin({ lat: sample.lat, lng: sample.lng }, sample.accuracy_m);
+        setRecordingSession((prev) => {
+          if (!prev || prev.status !== 'recording') return prev;
+          const res = appendRecordingSample(prev, sample, liveGpsFilterRef.current);
+          if (res.accepted || res.session.last_accuracy_m !== prev.last_accuracy_m) {
+            void offlineDb.saveActiveRecording(res.session);
+          }
+          return res.session;
+        });
+      },
+      onError: (_code, msg) => {
+        showToast(msg);
+      },
+    });
+  }, [showToast]);
+
+  useEffect(() => {
+    if (prefsLoaded && recordingSession?.status === 'recording' && !liveWatchRef.current) {
+      attachLiveGpsWatch();
+    }
+    if (!recordingSession || recordingSession.status !== 'recording') {
+      if (liveWatchRef.current && (!recordingSession || recordingSession.status === 'paused')) {
+        liveWatchRef.current.stop();
+        liveWatchRef.current = null;
+      }
+    }
+  }, [prefsLoaded, recordingSession?.status, attachLiveGpsWatch]);
+
+  useEffect(() => {
+    return () => {
+      liveWatchRef.current?.stop();
+      liveWatchRef.current = null;
+    };
+  }, []);
+
+  const handleStartRecording = async () => {
+    liveGpsFilterRef.current = new GPSFilter();
+    const initialSample = usingRealGps
+      ? { lat: userOrigin.lat, lng: userOrigin.lng, accuracy: 18, ele_m: null }
+      : { lat: userOrigin.lat, lng: userOrigin.lng, accuracy: 25, ele_m: null };
+    const session = createRecordingSession({ startPoint: initialSample });
+    setRecordingSession(session);
+    await offlineDb.saveActiveRecording(session);
+    attachLiveGpsWatch();
+    showToast('Запись GPS-трека запущена — ставьте путевые точки одним нажатием.');
+  };
+
+  const handlePauseRecording = () => {
+    liveWatchRef.current?.stop();
+    liveWatchRef.current = null;
+    setRecordingSession((prev) => {
+      if (!prev) return null;
+      const next = pauseRecordingSession(prev);
+      void offlineDb.saveActiveRecording(next);
+      return next;
+    });
+  };
+
+  const handleResumeRecording = () => {
+    setRecordingSession((prev) => {
+      if (!prev) return null;
+      const next = resumeRecordingSession(prev);
+      void offlineDb.saveActiveRecording(next);
+      return next;
+    });
+    attachLiveGpsWatch();
+  };
+
+  const handleAddLiveWaypoint = (kind: WaypointKind, depthM: number | null, note: string) => {
+    if (!recordingSession) return;
+    const lastPt = recordingSession.points[recordingSession.points.length - 1];
+    const coords = lastPt ? { lat: lastPt.lat, lng: lastPt.lng } : userOrigin;
+    const next = addRecordingWaypoint(recordingSession, {
+      kind,
+      lat: coords.lat,
+      lng: coords.lng,
+      depth_m: depthM,
+      note,
+    });
+    setRecordingSession(next);
+    void offlineDb.saveActiveRecording(next);
+
+    // If depth provided near selected water body, also persist as local bathymetry point
+    if (
+      depthM !== null &&
+      depthM > 0 &&
+      selectedWaterBody &&
+      haversineMeters(coords, selectedWaterBody.center) < 15_000
+    ) {
+      const bp: BathymetryPoint = {
+        id: `bp-wpt-${Date.now()}`,
+        water_body_id: selectedWaterBody.id,
+        lat: coords.lat,
+        lng: coords.lng,
+        depth_m: Number(depthM.toFixed(1)),
+        source: 'manual',
+        user_id: user.id,
+        created_at: new Date().toISOString(),
+        confidence: 0.92,
+      };
+      void offlineDb.appendLocalDepthPoint(selectedWaterBody.id, bp);
+      handleIncomingDepthPoint(bp);
+    }
+
+    showToast(`Точка «${WAYPOINT_KIND_META[kind].shortLabel}» добавлена на маршрут.`);
+  };
+
+  const handleStopAndSaveRecording = async (customName?: string) => {
+    liveWatchRef.current?.stop();
+    liveWatchRef.current = null;
+    if (!recordingSession) return;
+    const palette = ['#7C3AED', '#0284C7', '#0D9488', '#D97706', '#DC2626', '#2563EB'];
+    const track = finalizeRecordingSession(recordingSession, {
+      name: customName,
+      color: palette[gpxTracks.length % palette.length],
+    });
+    const nextTracks = [track, ...gpxTracks];
+    setGpxTracks(nextTracks);
+    await offlineDb.saveGpxTracks(nextTracks);
+    await offlineDb.clearActiveRecording();
+    setRecordingSession(null);
+    setLayers((prev) => ({ ...prev, gpxTracks: true }));
+    showToast(`Маршрут «${track.name}» сохранён в дневник и добавлен на карту.`);
+  };
+
+  const handleDiscardRecording = async () => {
+    liveWatchRef.current?.stop();
+    liveWatchRef.current = null;
+    setRecordingSession(null);
+    await offlineDb.clearActiveRecording();
+    showToast('Текущая запись трека сброшена.');
   };
 
   return (
-    <div className="min-h-dvh w-full max-w-full overflow-x-hidden bg-[#F4F7F9] text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex flex-col">
+    <div
+      className={`min-h-dvh w-full max-w-full overflow-x-hidden flex flex-col ${
+        themeMode === 'glare'
+          ? 'bg-white text-slate-950'
+          : 'bg-[#F4F7F9] text-slate-900 dark:bg-slate-950 dark:text-slate-100'
+      }`}
+    >
       <TopNav
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onOpenQuickMark={() => setQuickMarkOpen(true)}
         isOnline={isOnline}
-        wsConnected={wsConnected}
-        pendingSyncCount={syncQueue.length}
-        syncingQueue={syncingQueue}
-        onSyncNow={() => void flushSyncQueue()}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        themeMode={themeMode}
+        onCycleTheme={handleCycleTheme}
+        isRecordingTrack={Boolean(recordingSession)}
       />
 
       {/* Offline Banner */}
       {!isOnline && (
-        <div className="bg-amber-500 px-4 py-1.5 text-center text-xs font-semibold text-white flex items-center justify-center gap-2">
+        <div className="bg-amber-600 glare:bg-amber-400 glare:text-slate-950 glare:border-b-2 glare:border-slate-950 px-4 py-1.5 text-center text-xs font-semibold text-white flex items-center justify-center gap-2">
           <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Офлайн-режим: доступны кэш водоёма, справочник рыб и очередь дневника ({syncQueue.length})</span>
+          <span>Автономный режим: доступны карта, локальный гидро-ИИ, GPS-трекинг и дневник</span>
         </div>
       )}
 
@@ -2325,8 +2429,8 @@ export default function App() {
           <div className="relative flex flex-col lg:flex-row h-[calc(100dvh-114px-env(safe-area-inset-bottom,0px))] lg:h-[calc(100dvh-57px)] overflow-hidden">
             {/* Map Canvas Column */}
             <div className="relative flex-1 h-full">
-              {/* Top-Center / Right Map Search & Live Filter Overlay */}
-              <div className="absolute left-3 right-3 top-14 z-10 flex flex-col gap-2 sm:left-auto sm:right-14 sm:top-3 sm:w-96">
+              {/* Top-Center / Right Map Search & Live Filter Overlay (single clean top row on mobile next to Offline button) */}
+              <div className="absolute left-3 right-14 top-3 z-10 flex flex-col gap-2 sm:left-auto sm:right-14 sm:top-3 sm:w-96">
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">
                     <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
@@ -2339,7 +2443,7 @@ export default function App() {
                       placeholder="Найти водоём (Истра, Сычёво, Тростенское...)"
                       value={searchQuery}
                       onChange={(e) => void handleSearchChange(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 bg-white/95 py-2.5 pl-9 pr-3 text-xs font-medium text-slate-900 shadow-sm backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100"
+                      className="w-full rounded-xl border border-slate-200 bg-white/95 py-2.5 pl-9 pr-3 text-xs font-medium text-slate-900 shadow-sm backdrop-blur glare:border-2 glare:border-slate-950 glare:bg-white dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100"
                     />
                   </div>
                   <button
@@ -2349,7 +2453,7 @@ export default function App() {
                     className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border px-3 py-2 text-xs font-semibold shadow-sm backdrop-blur ${
                       showFilters
                         ? 'border-sky-600 bg-sky-700 text-white'
-                        : 'border-slate-200 bg-white/95 text-slate-700 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200'
+                        : 'border-slate-200 bg-white/95 text-slate-700 glare:border-2 glare:border-slate-950 glare:bg-white dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200'
                     }`}
                   >
                     <Filter className="h-4 w-4" aria-hidden="true" />
@@ -2484,6 +2588,8 @@ export default function App() {
                   })
                 }
                 discoveringOsm={discoveringOsm}
+                liveRecording={recordingSession}
+                layerMenuToggleSignal={layerMenuToggleSignal}
               />
 
               <GoodBiteWidget
@@ -2520,22 +2626,45 @@ export default function App() {
                 weather={effectiveWeather}
               />
 
-              {/* Mobile Compact Selected Water Body Bottom Toolbar Container */}
+              <LiveTrackDock
+                session={recordingSession}
+                themeMode={themeMode}
+                mobileSheetOpen={mobileSheetOpen}
+                hasSelectedWaterBody={Boolean(selectedWaterBody)}
+                goodBiteCount={goodBiteItems.length}
+                layersActiveCount={
+                  Number(layers.contours) +
+                  Number(layers.prospective) +
+                  Number(layers.fishActivityHeatmap) +
+                  Number(layers.gpxTracks)
+                }
+                onStartRecording={() => void handleStartRecording()}
+                onPauseRecording={handlePauseRecording}
+                onResumeRecording={handleResumeRecording}
+                onAddWaypoint={handleAddLiveWaypoint}
+                onStopAndSave={(customName) => void handleStopAndSaveRecording(customName)}
+                onDiscardRecording={() => void handleDiscardRecording()}
+                onLocateUser={handleLocateUser}
+                onToggleLayersMenu={() => setLayerMenuToggleSignal((s) => s + 1)}
+                onOpenGoodBiteMobile={() => setGoodBiteMobileOpen(true)}
+              />
+
+              {/* Mobile Compact Selected Water Body Bottom Bar (positioned right under thumb dock with zero overlap) */}
               {selectedWaterBody && !mobileSheetOpen && (() => {
                 const mobileCrayfish = assessCrayfishPresence(selectedWaterBody);
                 return (
-                  <div className="lg:hidden fixed bottom-16 left-0 right-0 z-20 px-3 pt-2 pb-safe pointer-events-none">
+                  <div className="lg:hidden fixed bottom-[62px] left-3 right-3 z-20 pointer-events-none">
                     <button
                       type="button"
                       onClick={() => setMobileSheetOpen(true)}
-                      className="pointer-events-auto mb-2 flex w-full items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white/95 px-4 py-3 text-left shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95"
+                      className="pointer-events-auto flex w-full items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white/95 px-3.5 py-2 text-left shadow-lg backdrop-blur glare:border-2 glare:border-slate-950 glare:bg-white dark:border-slate-700 dark:bg-slate-900/95"
                     >
                       <div className="min-w-0">
                         <div className="truncate text-sm font-bold text-slate-900 dark:text-white">
                           {selectedWaterBody.display_label}
                         </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500 dark:text-slate-400">
-                          <span>Прогноз, глубины и маршрут</span>
+                        <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>Прогноз, ИИ-рельеф и маршрут</span>
                           <span aria-hidden="true">·</span>
                           <span
                             className={
@@ -2550,7 +2679,7 @@ export default function App() {
                           </span>
                         </div>
                       </div>
-                      <ChevronUp className="h-5 w-5 shrink-0 text-sky-700" aria-hidden="true" />
+                      <ChevronUp className="h-5 w-5 shrink-0 text-sky-700 dark:text-sky-400" aria-hidden="true" />
                     </button>
                   </div>
                 );
@@ -2746,8 +2875,6 @@ export default function App() {
             isOnline={isOnline}
             manualOffline={manualOffline}
             onToggleManualOffline={setManualOffline}
-            syncQueue={syncQueue}
-            onFlushSyncQueue={() => void flushSyncQueue()}
             offlineRegions={offlineRegions}
             selectedRegionId={selectedRegionId}
             onDownloadOfflineRegion={handleDownloadOfflineRegion}
@@ -2765,10 +2892,8 @@ export default function App() {
             onFocusGpxTrack={handleFocusGpxTrack}
             onCreateDiaryEntry={(p) => submitReportOrQueue({ ...p, source: 'diary' })}
             onDeleteReport={handleDeleteReport}
-            onAuthLogin={handleAuthLogin}
-            onAuthRegister={handleAuthRegister}
-            onAuthLogout={handleAuthLogout}
-            onUpdatePrivacy={handleUpdatePrivacy}
+            onUpdateLocalProfile={handleUpdateLocalProfile}
+            onImportBackupData={handleImportBackupData}
           />
         )}
       </main>

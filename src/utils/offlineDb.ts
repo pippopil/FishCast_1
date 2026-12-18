@@ -5,7 +5,11 @@ import type {
   FishSpecies,
   GpxRouteTrack,
   KnotGuide,
+  LiveRecordingSession,
+  OfflineMapRegion,
   SyncQueueItem,
+  ThemeMode,
+  UserProfile,
   WaterBody,
   WaterBodyAccessPoint,
   WaterBodyAnalysis,
@@ -746,5 +750,197 @@ export const offlineDb = {
         storageEstimateUsedBytes,
       };
     }
+  },
+
+  async saveLocalProfile(profile: UserProfile): Promise<void> {
+    await kvSet('local_angler_profile', profile);
+    try {
+      localStorage.setItem('fishcast_local_profile', JSON.stringify(profile));
+    } catch {
+      // ignore storage quota errors
+    }
+  },
+
+  async getLocalProfile(): Promise<UserProfile | null> {
+    const idb = await kvGet<UserProfile>('local_angler_profile');
+    if (idb && typeof idb.nickname === 'string') return idb;
+    try {
+      const raw = localStorage.getItem('fishcast_local_profile');
+      if (raw) {
+        const parsed = JSON.parse(raw) as UserProfile;
+        if (parsed && typeof parsed.nickname === 'string') return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  },
+
+  async saveActiveRecording(session: LiveRecordingSession | null): Promise<void> {
+    if (!session) {
+      await kvSet('active_live_recording', null);
+      return;
+    }
+    await kvSet('active_live_recording', session);
+  },
+
+  async getActiveRecording(): Promise<LiveRecordingSession | null> {
+    return kvGet<LiveRecordingSession>('active_live_recording');
+  },
+
+  async clearActiveRecording(): Promise<void> {
+    await kvSet('active_live_recording', null);
+  },
+
+  async saveThemeMode(mode: ThemeMode): Promise<void> {
+    await kvSet('theme_mode', mode);
+    try {
+      localStorage.setItem('fishcast_theme_mode', mode);
+    } catch {
+      // ignore
+    }
+  },
+
+  async getThemeMode(): Promise<ThemeMode | null> {
+    try {
+      const ls = localStorage.getItem('fishcast_theme_mode');
+      if (ls === 'day' || ls === 'glare' || ls === 'night') return ls;
+    } catch {
+      // ignore
+    }
+    const idb = await kvGet<ThemeMode>('theme_mode');
+    return idb === 'day' || idb === 'glare' || idb === 'night' ? idb : null;
+  },
+
+  async getLocalDepthPoints(waterBodyId: string): Promise<BathymetryPoint[]> {
+    const map = (await kvGet<Record<string, BathymetryPoint[]>>('local_depth_points_by_wb')) ?? {};
+    return Array.isArray(map[waterBodyId]) ? map[waterBodyId] : [];
+  },
+
+  async saveLocalDepthPoints(waterBodyId: string, points: BathymetryPoint[]): Promise<void> {
+    const map = (await kvGet<Record<string, BathymetryPoint[]>>('local_depth_points_by_wb')) ?? {};
+    map[waterBodyId] = points;
+    await kvSet('local_depth_points_by_wb', map);
+  },
+
+  async appendLocalDepthPoint(waterBodyId: string, point: BathymetryPoint): Promise<BathymetryPoint[]> {
+    const existing = await this.getLocalDepthPoints(waterBodyId);
+    const merged = [point, ...existing.filter((p) => p.id !== point.id)];
+    await this.saveLocalDepthPoints(waterBodyId, merged);
+    return merged;
+  },
+
+  async exportAllLocalData(): Promise<{
+    schema_version: 1;
+    exported_at: string;
+    profile: UserProfile | null;
+    theme_mode: ThemeMode | null;
+    reports: CatchReport[];
+    gpx_tracks: GpxRouteTrack[];
+    water_bodies: WaterBody[];
+    favorite_ids: string[];
+    depth_points_by_wb: Record<string, BathymetryPoint[]>;
+    offline_regions: OfflineMapRegion[];
+  }> {
+    const [profile, theme_mode, reports, gpx_tracks, water_bodies, favorite_ids, depth_points_by_wb, offline_regions] =
+      await Promise.all([
+        this.getLocalProfile(),
+        this.getThemeMode(),
+        kvGet<CatchReport[]>('reports_cache'),
+        kvGet<GpxRouteTrack[]>('gpx_route_tracks'),
+        kvGet<WaterBody[]>('water_bodies'),
+        kvGet<string[]>('favorite_ids'),
+        kvGet<Record<string, BathymetryPoint[]>>('local_depth_points_by_wb'),
+        kvGet<OfflineMapRegion[]>('offline_map_regions'),
+      ]);
+    return {
+      schema_version: 1,
+      exported_at: new Date().toISOString(),
+      profile,
+      theme_mode,
+      reports: reports ?? [],
+      gpx_tracks: gpx_tracks ?? [],
+      water_bodies: water_bodies ?? [],
+      favorite_ids: favorite_ids ?? [],
+      depth_points_by_wb: depth_points_by_wb ?? {},
+      offline_regions: offline_regions ?? [],
+    };
+  },
+
+  async importAllLocalData(payload: {
+    profile?: UserProfile | null;
+    theme_mode?: ThemeMode | null;
+    reports?: CatchReport[];
+    gpx_tracks?: GpxRouteTrack[];
+    water_bodies?: WaterBody[];
+    favorite_ids?: string[];
+    depth_points_by_wb?: Record<string, BathymetryPoint[]>;
+  }): Promise<{
+    reportsCount: number;
+    tracksCount: number;
+    waterBodiesCount: number;
+  }> {
+    if (payload.profile) {
+      await this.saveLocalProfile(payload.profile);
+    }
+    if (payload.theme_mode === 'day' || payload.theme_mode === 'glare' || payload.theme_mode === 'night') {
+      await this.saveThemeMode(payload.theme_mode);
+    }
+    let reportsCount = 0;
+    if (Array.isArray(payload.reports)) {
+      const existing = (await kvGet<CatchReport[]>('reports_cache')) ?? [];
+      const byId = new Map<string, CatchReport>();
+      for (const r of existing) byId.set(r.id, r);
+      for (const r of payload.reports) {
+        if (r && typeof r.id === 'string') byId.set(r.id, r);
+      }
+      const merged = Array.from(byId.values()).sort(
+        (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+      );
+      await kvSet('reports_cache', merged);
+      reportsCount = merged.length;
+    }
+    let tracksCount = 0;
+    if (Array.isArray(payload.gpx_tracks)) {
+      const existing = (await kvGet<GpxRouteTrack[]>('gpx_route_tracks')) ?? [];
+      const byId = new Map<string, GpxRouteTrack>();
+      for (const t of existing) byId.set(t.id, t);
+      for (const t of payload.gpx_tracks) {
+        if (t && typeof t.id === 'string') byId.set(t.id, t);
+      }
+      const merged = Array.from(byId.values());
+      await kvSet('gpx_route_tracks', merged);
+      tracksCount = merged.length;
+    }
+    let waterBodiesCount = 0;
+    if (Array.isArray(payload.water_bodies)) {
+      const existing = (await kvGet<WaterBody[]>('water_bodies')) ?? [];
+      const byId = new Map<string, WaterBody>();
+      for (const wb of existing) byId.set(wb.id, wb);
+      for (const wb of payload.water_bodies) {
+        if (wb && typeof wb.id === 'string') byId.set(wb.id, wb);
+      }
+      const merged = Array.from(byId.values());
+      await kvSet('water_bodies', merged);
+      waterBodiesCount = merged.length;
+    }
+    if (Array.isArray(payload.favorite_ids)) {
+      const existingFavs = (await kvGet<string[]>('favorite_ids')) ?? [];
+      await kvSet('favorite_ids', Array.from(new Set([...existingFavs, ...payload.favorite_ids])));
+    }
+    if (payload.depth_points_by_wb && typeof payload.depth_points_by_wb === 'object') {
+      const existingMap = (await kvGet<Record<string, BathymetryPoint[]>>('local_depth_points_by_wb')) ?? {};
+      for (const [wbId, pts] of Object.entries(payload.depth_points_by_wb)) {
+        if (!Array.isArray(pts)) continue;
+        const byId = new Map<string, BathymetryPoint>();
+        for (const p of existingMap[wbId] ?? []) byId.set(p.id, p);
+        for (const p of pts) {
+          if (p && typeof p.id === 'string') byId.set(p.id, p);
+        }
+        existingMap[wbId] = Array.from(byId.values());
+      }
+      await kvSet('local_depth_points_by_wb', existingMap);
+    }
+    return { reportsCount, tracksCount, waterBodiesCount };
   },
 };

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Anchor,
   Bell,
@@ -19,6 +19,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Star,
   Thermometer,
   ThumbsDown,
@@ -42,6 +43,10 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  analyzeBathymetryIntelligence,
+  buildLocalAiTacticalBrief,
+} from '../lib/bathymetryAi';
+import {
   buildBathymetryProfile,
   buildOptimalDepartureSummary,
   buildSampleSonarCsv,
@@ -55,6 +60,7 @@ import {
 } from '../lib/fishLogic';
 import { assessCrayfishPresence } from '../data/crayfishData';
 import type {
+  AiTacticalBrief,
   BathymetryPoint,
   BiteForecastResponse,
   BiteForecastSlot,
@@ -382,6 +388,97 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
     () => speciesList.find((s) => s.id === selectedFishId) ?? speciesList[0],
     [speciesList, selectedFishId]
   );
+
+  const currentMonth = useMemo(() => new Date().getMonth() + 1, []);
+  const bathymetryIntel = useMemo(
+    () =>
+      analyzeBathymetryIntelligence({
+        waterBody,
+        depthPoints,
+        prospectiveZones,
+        weather,
+        species: selectedSpeciesObj ?? null,
+        month: currentMonth,
+        regime: forecast?.regime,
+      }),
+    [waterBody, depthPoints, prospectiveZones, weather, selectedSpeciesObj, currentMonth, forecast?.regime]
+  );
+
+  const localAiBrief = useMemo(
+    () =>
+      buildLocalAiTacticalBrief({
+        waterBody,
+        bathymetryIntel,
+        weather,
+        forecast,
+        species: selectedSpeciesObj ?? null,
+        reports,
+        month: currentMonth,
+      }),
+    [waterBody, bathymetryIntel, weather, forecast, selectedSpeciesObj, reports, currentMonth]
+  );
+
+  const [geminiBrief, setGeminiBrief] = useState<AiTacticalBrief | null>(null);
+  const [geminiBusy, setGeminiBusy] = useState(false);
+  const [geminiNote, setGeminiNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGeminiBrief(null);
+    setGeminiNote(null);
+  }, [waterBody.id, selectedFishId]);
+
+  const activeTacticalBrief = geminiBrief ?? localAiBrief;
+
+  const handleEnhanceBriefWithGemini = async () => {
+    if (!isOnline || geminiBusy) return;
+    setGeminiBusy(true);
+    setGeminiNote(null);
+    try {
+      const sortedSlots = [...(forecast?.slots ?? [])].sort((a, b) => b.f_index - a.f_index);
+      const topSlot = sortedSlots[0];
+      const res = await fetch('/api/v1/ai/tactical-brief', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          water_body_name: waterBody.display_label,
+          water_body_type: waterBodyTypeRu(waterBody.type),
+          species_id: selectedSpeciesObj?.id ?? selectedFishId,
+          species_name: selectedSpeciesObj?.name ?? 'Рыба',
+          target_depth_m: bathymetryIntel.target_horizon_label,
+          max_depth_m: bathymetryIntel.max_depth_m,
+          avg_depth_m: bathymetryIntel.avg_depth_m,
+          thermocline_depth_m: bathymetryIntel.thermocline_depth_m,
+          thermocline_note: bathymetryIntel.thermocline_note,
+          windward_hint: bathymetryIntel.windward_relief_hint,
+          prospective_zones: bathymetryIntel.top_structure_highlights.slice(0, 4),
+          air_temp_c: weather?.air_temp_c ?? 14,
+          water_temp_c: weather?.water_temp_c ?? 13,
+          pressure_mmhg: weather?.pressure_mmhg ?? 756,
+          pressure_trend: weather?.pressure_trend ?? 'steady',
+          wind_speed_ms: weather?.wind_speed_ms ?? 3,
+          peak_f_index: topSlot?.f_index ?? null,
+          peak_hour: topSlot?.hour_interval ?? null,
+          regime: forecast?.regime === 'ice' ? 'ice' : 'open_water',
+          local_lure_advice: bathymetryIntel.lure_weight_advice,
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        setGeminiNote(err?.error ?? 'Работает автономный гидро-ИИ на устройстве.');
+        return;
+      }
+      const data = (await res.json()) as { brief?: AiTacticalBrief };
+      if (data.brief) {
+        setGeminiBrief(data.brief);
+      } else {
+        setGeminiNote('Работает автономный гидро-ИИ на устройстве.');
+      }
+    } catch {
+      setGeminiNote('Нет ответа от облака — используется локальный гидро-ИИ.');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
 
   const runSpeciesVerification = async (payload: {
     speciesId: string;
@@ -1879,6 +1976,82 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
               </div>
             </div>
 
+            {/* Deep AI Bite & Bathymetry Tactical Brief */}
+            <div
+              data-testid="ai-tactical-brief-card"
+              className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5 glare:border-2 glare:border-slate-950 glare:bg-white dark:border-slate-800 dark:bg-slate-800/50"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                  <Sparkles className="h-4 w-4 text-sky-700 dark:text-sky-400 shrink-0" aria-hidden="true" />
+                  <span>ИИ-разбор рельефа и клёва</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                    {activeTacticalBrief.source === 'gemini-ai' ? 'Gemini AI' : 'Гидро-ИИ офлайн'}
+                  </span>
+                  {isOnline && activeTacticalBrief.source !== 'gemini-ai' && (
+                    <button
+                      type="button"
+                      data-testid="enhance-ai-brief-btn"
+                      disabled={geminiBusy}
+                      onClick={() => void handleEnhanceBriefWithGemini()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-sky-800 hover:bg-sky-50 disabled:opacity-60 dark:border-sky-800 dark:bg-slate-900 dark:text-sky-300"
+                    >
+                      {geminiBusy ? 'Анализ...' : 'Углубить ИИ'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200">
+                {activeTacticalBrief.summary}
+              </p>
+
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 dark:border-slate-700 dark:bg-slate-900">
+                  <div className="text-[10px] text-slate-500">Целевой горизонт</div>
+                  <div className="mt-0.5 font-mono font-bold text-sky-800 dark:text-sky-300 tabular-nums">
+                    {activeTacticalBrief.target_depth_m}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 dark:border-slate-700 dark:bg-slate-900">
+                  <div className="text-[10px] text-slate-500">Термоклин</div>
+                  <div className="mt-0.5 font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {bathymetryIntel.thermocline_depth_m !== null
+                      ? `~${bathymetryIntel.thermocline_depth_m.toFixed(1).replace('.', ',')} м`
+                      : 'равномерный'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                <p>
+                  <strong className="text-slate-900 dark:text-slate-100">Слой воды: </strong>
+                  {activeTacticalBrief.thermocline_note}
+                </p>
+                <p>
+                  <strong className="text-slate-900 dark:text-slate-100">Подача под глубину: </strong>
+                  {activeTacticalBrief.lure_tactic}
+                </p>
+                <p>
+                  <strong className="text-slate-900 dark:text-slate-100">Погодный фактор: </strong>
+                  {activeTacticalBrief.weather_risk}
+                </p>
+                {activeTacticalBrief.top_zones.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-700 dark:text-slate-300">
+                    {activeTacticalBrief.top_zones.map((zoneText, i) => (
+                      <li key={i}>{zoneText}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {geminiNote && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">{geminiNote}</p>
+              )}
+            </div>
+
             {/* Matched Lures */}
             <div>
               <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
@@ -1936,6 +2109,55 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
                 <ShieldAlert className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
                 Не для навигации. Данные приблизительные.
               </p>
+            </div>
+
+            {/* Bathymetry Depth Bands & Thermocline Intelligence */}
+            <div
+              data-testid="bathymetry-depth-bands-card"
+              className="rounded-2xl border border-slate-200 p-3.5 space-y-3 glare:border-2 glare:border-slate-950 dark:border-slate-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  Горизонты рельефа и термоклин
+                </span>
+                <span className="font-mono text-[11px] font-semibold text-sky-800 dark:text-sky-300 tabular-nums">
+                  Цель: {bathymetryIntel.target_horizon_label}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {bathymetryIntel.depth_bands.map((band) => (
+                  <div key={band.id} className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        {band.label}{' '}
+                        <span className="font-mono text-slate-500 tabular-nums">({band.depth_range_label})</span>
+                      </span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                        {band.share_pct}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                      <div
+                        className={`h-full rounded-full ${
+                          band.id === 'shallow'
+                            ? 'bg-sky-500'
+                            : band.id === 'slope'
+                              ? 'bg-teal-600'
+                              : 'bg-indigo-700'
+                        }`}
+                        style={{ width: `${Math.max(4, band.share_pct)}%` }}
+                      />
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">{band.role_note}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="border-t border-slate-100 pt-2 text-[11px] leading-relaxed text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                <div>{bathymetryIntel.thermocline_note}</div>
+                <div className="mt-1">{bathymetryIntel.windward_relief_hint}</div>
+              </div>
             </div>
 
             {/* Bathymetry Bottom Profile Chart along Selected Line (Recharts) */}

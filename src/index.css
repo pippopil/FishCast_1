@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+@custom-variant glare (&:where([data-theme="glare"], [data-theme="glare"] *));
 
 @layer base {
   :root {
@@ -13,9 +14,45 @@
     overflow-x: hidden;
   }
 
+  [data-theme="glare"] body {
+    background-color: #ffffff;
+    color: #020617;
+  }
+
   .font-mono {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
+  }
+}
+
+/* High-contrast outdoor glare theme enhancements (no brittle dark overrides) */
+@layer utilities {
+  [data-theme="glare"] .bg-white\/95,
+  [data-theme="glare"] .bg-white\/90 {
+    background-color: #ffffff;
+    backdrop-filter: none;
+  }
+
+  [data-theme="glare"] .border-slate-200,
+  [data-theme="glare"] .border-slate-200\/80 {
+    border-color: #334155;
+  }
+
+  [data-theme="glare"] .text-slate-500 {
+    color: #334155;
+  }
+
+  [data-theme="glare"] .text-slate-600 {
+    color: #0f172a;
+  }
+
+  [data-theme="glare"] .text-slate-400 {
+    color: #475569;
+  }
+
+  [data-theme="glare"] .shadow-lg,
+  [data-theme="glare"] .shadow-xl {
+    box-shadow: 0 4px 0 rgba(15, 23, 42, 0.14);
   }
 }
 
@@ -41,6 +78,6 @@
 
 @media (max-width: 767px) {
   .maplibregl-ctrl-top-right {
-    top: 104px !important;
+    top: 64px !important;
   }
 }

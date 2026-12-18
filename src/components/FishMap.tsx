@@ -19,6 +19,7 @@ import {
 import { generateBathymetryContours, haversineMeters } from '../lib/fishLogic';
 import { buildCatchActivityHeatmapGeoJson } from '../lib/catchActivityHeatmap';
 import { buildGpxTracksGeoJson } from '../lib/gpxParser';
+import { buildLiveRecordingGeoJson } from '../lib/trackRecorder';
 import { buildWaterBodiesMapLayersGeoJson } from '../lib/waterGeometry';
 import {
   bboxToPolygonRing,
@@ -34,6 +35,7 @@ import type {
   CatchReport,
   GpxRouteTrack,
   LatLng,
+  LiveRecordingSession,
   MapBbox,
   OfflineMapRegion,
   ProspectiveZone,
@@ -183,6 +185,8 @@ interface FishMapProps {
   focusPoint?: { lat: number; lng: number; zoom?: number; ts: number } | null;
   onDiscoverNearby?: (center: LatLng) => Promise<void> | void;
   discoveringOsm?: boolean;
+  liveRecording?: LiveRecordingSession | null;
+  layerMenuToggleSignal?: number;
 }
 
 function buildHydroStyle(baseStyle: 'scheme' | 'satellite'): maplibregl.StyleSpecification {
@@ -277,6 +281,8 @@ export const FishMap: React.FC<FishMapProps> = ({
   focusPoint = null,
   onDiscoverNearby,
   discoveringOsm = false,
+  liveRecording = null,
+  layerMenuToggleSignal = 0,
 }) => {
   ensureOfflineTileProtocol();
   globalMapOnlineFlag = isOnline;
@@ -318,6 +324,13 @@ export const FishMap: React.FC<FishMapProps> = ({
   useEffect(() => {
     void offlineDb.getMapTilesStats().then(setIdbStats);
   }, [showOfflineMenu, offlineRegions.length]);
+
+  useEffect(() => {
+    if (layerMenuToggleSignal > 0) {
+      setShowLayerMenu((v) => !v);
+      setShowOfflineMenu(false);
+    }
+  }, [layerMenuToggleSignal]);
 
   const activeDownloadTarget = useMemo(() => {
     if (selectedPresetId === 'custom') {
@@ -479,6 +492,10 @@ export const FishMap: React.FC<FishMapProps> = ({
   const visibleGpxTracksCount = useMemo(
     () => gpxTracks.filter((t) => t.visible).length,
     [gpxTracks]
+  );
+  const liveRecordingGeoJson = useMemo(
+    () => buildLiveRecordingGeoJson(liveRecording),
+    [liveRecording]
   );
 
   const routeGeoJson = useMemo(() => {
@@ -966,6 +983,64 @@ export const FishMap: React.FC<FishMapProps> = ({
           },
         });
       }
+
+      if (!map.getSource('live-recording-source')) {
+        map.addSource('live-recording-source', { type: 'geojson', data: liveRecordingGeoJson });
+        map.addLayer({
+          id: 'live-recording-casing',
+          type: 'line',
+          source: 'live-recording-source',
+          filter: ['==', ['get', 'kind'], 'live_line'],
+          layout: {
+            'line-cap': 'round',
+            'line-join': 'round',
+          },
+          paint: {
+            'line-color': '#FFFFFF',
+            'line-width': 7,
+            'line-opacity': 0.92,
+          },
+        });
+        map.addLayer({
+          id: 'live-recording-line',
+          type: 'line',
+          source: 'live-recording-source',
+          filter: ['==', ['get', 'kind'], 'live_line'],
+          layout: {
+            'line-cap': 'round',
+            'line-join': 'round',
+          },
+          paint: {
+            'line-color': ['coalesce', ['get', 'color'], '#0EA5E9'],
+            'line-width': 4,
+            'line-opacity': 0.98,
+          },
+        });
+        map.addLayer({
+          id: 'live-recording-waypoints',
+          type: 'circle',
+          source: 'live-recording-source',
+          filter: ['==', ['get', 'kind'], 'live_waypoint'],
+          paint: {
+            'circle-color': ['coalesce', ['get', 'color'], '#0D9488'],
+            'circle-radius': 6.5,
+            'circle-stroke-width': 2.5,
+            'circle-stroke-color': '#FFFFFF',
+          },
+        });
+        map.addLayer({
+          id: 'live-recording-head',
+          type: 'circle',
+          source: 'live-recording-source',
+          filter: ['==', ['get', 'kind'], 'live_head'],
+          paint: {
+            'circle-color': ['coalesce', ['get', 'color'], '#0284C7'],
+            'circle-radius': 8,
+            'circle-stroke-width': 3,
+            'circle-stroke-color': '#FFFFFF',
+          },
+        });
+      }
     };
 
     const syncViewportBounds = () => {
@@ -1159,7 +1234,8 @@ export const FishMap: React.FC<FishMapProps> = ({
     (map.getSource('access-pins') as maplibregl.GeoJSONSource | undefined)?.setData(accessPinGeoJson);
     (map.getSource('offline-regions') as maplibregl.GeoJSONSource | undefined)?.setData(offlineRegionsGeoJson);
     (map.getSource('gpx-tracks-source') as maplibregl.GeoJSONSource | undefined)?.setData(gpxTracksGeoJson);
-  }, [mapReady, waterGeoJson, waterRiversGeoJson, waterMarkersGeoJson, contoursGeoJson, depthPointsGeoJson, zonesGeoJson, fishActivityGeoJson, reportsGeoJson, routeGeoJson, accessPinGeoJson, offlineRegionsGeoJson, gpxTracksGeoJson]);
+    (map.getSource('live-recording-source') as maplibregl.GeoJSONSource | undefined)?.setData(liveRecordingGeoJson);
+  }, [mapReady, waterGeoJson, waterRiversGeoJson, waterMarkersGeoJson, contoursGeoJson, depthPointsGeoJson, zonesGeoJson, fishActivityGeoJson, reportsGeoJson, routeGeoJson, accessPinGeoJson, offlineRegionsGeoJson, gpxTracksGeoJson, liveRecordingGeoJson]);
 
   // Layer visibility toggles
   useEffect(() => {
@@ -1401,16 +1477,16 @@ export const FishMap: React.FC<FishMapProps> = ({
         />
       )}
 
-      {/* Top-Left Layer Switcher, Offline Map Downloader & Quick Controls */}
-      <div className={`absolute left-3 top-3 ${isSelectingCustomArea ? 'z-40' : 'z-20'} flex flex-col items-start gap-2`}>
-        <div className="flex flex-wrap items-center gap-1.5 md:gap-2">
+      {/* Top-Left Layer Switcher, Offline Map Downloader & Quick Controls (Desktop/Tablet) */}
+      <div className={`absolute left-3 top-14 md:top-3 ${isSelectingCustomArea ? 'z-40' : 'z-20'} flex flex-col items-start gap-2`}>
+        <div className="hidden md:flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => {
               setShowLayerMenu((v) => !v);
               setShowOfflineMenu(false);
             }}
-            className="inline-flex min-h-[40px] items-center gap-1.5 md:gap-2 rounded-xl border border-slate-200 bg-white/95 px-2.5 md:px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-sm backdrop-blur hover:bg-white dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100 whitespace-nowrap"
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-sm backdrop-blur hover:bg-white dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100 whitespace-nowrap"
           >
             <Layers className="h-4 w-4 text-sky-700 dark:text-sky-400" aria-hidden="true" />
             Слои глубин
@@ -1427,28 +1503,10 @@ export const FishMap: React.FC<FishMapProps> = ({
               });
             }}
             aria-label="Центрировать на моей позиции"
-            className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-slate-200 bg-white/95 px-2.5 md:px-3 py-2 text-xs font-medium text-slate-700 shadow-sm backdrop-blur hover:bg-white dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200"
+            className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-slate-200 bg-white/95 px-3 py-2 text-xs font-medium text-slate-700 shadow-sm backdrop-blur hover:bg-white dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200"
           >
             <LocateFixed className="h-4 w-4" aria-hidden="true" />
           </button>
-
-          {onDiscoverNearby && hasWaterBodiesNearCenter && !isSelectingCustomArea && (
-            <button
-              type="button"
-              data-testid="map-discover-osm-mobile-btn"
-              disabled={discoveringOsm || !isOnline}
-              onClick={() => void onDiscoverNearby(mapCenter)}
-              aria-label="Загрузить водоёмы из OSM в текущей области"
-              title="Найти водоёмы OSM в этой области"
-              className="md:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-sky-600/35 bg-white/95 px-2.5 py-2 text-xs font-semibold text-sky-800 shadow-sm backdrop-blur hover:bg-sky-50 disabled:opacity-60 dark:border-sky-500/40 dark:bg-slate-900/95 dark:text-sky-300"
-            >
-              {discoveringOsm ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Compass className="h-4 w-4" aria-hidden="true" />
-              )}
-            </button>
-          )}
         </div>
 
         {/* Desktop & Tablet Row 2 (below search bar y-level): Offline Maps + Bite Alerts + OSM Refresh */}
@@ -1967,7 +2025,7 @@ export const FishMap: React.FC<FishMapProps> = ({
 
       {/* Empty-area prompt: Discover OSM water bodies around current map center */}
       {onDiscoverNearby && !hasWaterBodiesNearCenter && !isSelectingCustomArea && (
-        <div className="pointer-events-none absolute top-[110px] sm:top-[64px] left-1/2 z-20 -translate-x-1/2">
+        <div className="pointer-events-none absolute top-[62px] left-1/2 z-20 -translate-x-1/2">
           <button
             type="button"
             data-testid="map-discover-nearby-btn"
@@ -1991,8 +2049,8 @@ export const FishMap: React.FC<FishMapProps> = ({
         </div>
       )}
 
-      {/* Bottom-Left Mandatory Bathymetry Disclaimer & Yandex Attribution / Open in Maps (FR-2.3, FR-9.7) */}
-      <div className="pointer-events-auto absolute bottom-[92px] lg:bottom-3 left-3 z-10 flex flex-col gap-1.5 max-w-[calc(100%-24px)] md:max-w-[260px] lg:max-w-[265px] xl:max-w-none">
+      {/* Bottom-Left Mandatory Bathymetry Disclaimer & Yandex Attribution / Open in Maps (Desktop/Tablet clear of thumb dock) */}
+      <div className="pointer-events-auto hidden md:flex absolute bottom-3 left-3 z-10 flex-col gap-1.5 max-w-[260px] lg:max-w-[265px] xl:max-w-none">
         <div
           data-testid="bathymetry-disclaimer"
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white/90 px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-sm backdrop-blur dark:border-slate-700 dark:bg-slate-900/90 dark:text-slate-300"

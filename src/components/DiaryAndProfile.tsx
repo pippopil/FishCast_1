@@ -10,7 +10,6 @@ import {
   EyeOff,
   HardDrive,
   Image as ImageIcon,
-  LogOut,
   Map as MapIcon,
   Maximize2,
   NotebookPen,
@@ -59,6 +58,7 @@ import {
   parseGpxRouteTrack,
   validateGpxFileMeta,
 } from '../lib/gpxParser';
+import { exportGpxTrackToXml } from '../lib/trackRecorder';
 import {
   formatPhotoSize,
   processAndValidateDiaryPhoto,
@@ -66,6 +66,7 @@ import {
 import { offlineDb, type OfflineStorageStats } from '../utils/offlineDb';
 import { resolveReportPhotoUrl } from '../utils/samplePhotos';
 import type {
+  BathymetryPoint,
   CatchReport,
   FishSpecies,
   GpxRouteTrack,
@@ -73,7 +74,7 @@ import type {
   OfflineMapRegion,
   ReportOutcome,
   ReportVisibility,
-  SyncQueueItem,
+  ThemeMode,
   UserProfile,
   WaterBody,
   WeatherSnapshot,
@@ -84,12 +85,10 @@ interface DiaryAndProfileProps {
   speciesList: FishSpecies[];
   waterBodies: WaterBody[];
   weather: WeatherSnapshot | null;
-  user: UserProfile | null;
+  user: UserProfile;
   isOnline: boolean;
   manualOffline: boolean;
   onToggleManualOffline: (offline: boolean) => void;
-  syncQueue: SyncQueueItem[];
-  onFlushSyncQueue: () => void;
   offlineRegions: OfflineMapRegion[];
   selectedRegionId: string;
   onDownloadOfflineRegion: (params: {
@@ -125,10 +124,16 @@ interface DiaryAndProfileProps {
     photo_mime?: string;
   }) => Promise<string | null>;
   onDeleteReport: (id: string) => Promise<void>;
-  onAuthLogin: (email: string, password: string) => Promise<string | null>;
-  onAuthRegister: (email: string, password: string, nickname: string) => Promise<string | null>;
-  onAuthLogout: () => Promise<void>;
-  onUpdatePrivacy: (privacy: ReportVisibility) => Promise<void>;
+  onUpdateLocalProfile: (patch: { nickname?: string; privacy_default?: ReportVisibility }) => Promise<void>;
+  onImportBackupData: (payload: {
+    profile?: UserProfile | null;
+    theme_mode?: ThemeMode | null;
+    reports?: CatchReport[];
+    gpx_tracks?: GpxRouteTrack[];
+    water_bodies?: WaterBody[];
+    favorite_ids?: string[];
+    depth_points_by_wb?: Record<string, BathymetryPoint[]>;
+  }) => Promise<{ reportsCount: number; tracksCount: number; waterBodiesCount: number }>;
 }
 
 export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
@@ -140,8 +145,6 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
   isOnline,
   manualOffline,
   onToggleManualOffline,
-  syncQueue,
-  onFlushSyncQueue,
   offlineRegions,
   selectedRegionId,
   onDownloadOfflineRegion,
@@ -154,10 +157,8 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
   onFocusGpxTrack,
   onCreateDiaryEntry,
   onDeleteReport,
-  onAuthLogin,
-  onAuthRegister,
-  onAuthLogout,
-  onUpdatePrivacy,
+  onUpdateLocalProfile,
+  onImportBackupData,
 }) => {
   const [outcome, setOutcome] = useState<ReportOutcome>('catch');
   const [speciesId, setSpeciesId] = useState(speciesList[0]?.id ?? 'pike');
@@ -370,12 +371,15 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
     offlineAbortRef.current?.abort();
   };
 
-  // Auth states
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
-  const [email, setEmail] = useState('angler@fishcast.ru');
-  const [password, setPassword] = useState('fishcast2026');
-  const [nickname, setNickname] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
+  // Standalone local profile & backup state
+  const [profileNickname, setProfileNickname] = useState(user.nickname);
+  const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setProfileNickname(user.nickname);
+  }, [user.nickname]);
 
   const diaryReports = reports;
   const weights = diaryReports
@@ -585,15 +589,64 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    const err =
-      authMode === 'login'
-        ? await onAuthLogin(email, password)
-        : await onAuthRegister(email, password, nickname);
-    if (err) setAuthError(err);
+  const exportFullBackup = async () => {
+    setBackupError(null);
+    setBackupMsg(null);
+    const snapshot = await offlineDb.exportAllLocalData();
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fishcast-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setBackupMsg(
+      `Резервная копия сохранена: ${snapshot.reports.length} отчётов, ${snapshot.gpx_tracks.length} GPX-треков.`
+    );
   };
+
+  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBackupError(null);
+    setBackupMsg(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as {
+        profile?: UserProfile | null;
+        theme_mode?: ThemeMode | null;
+        reports?: CatchReport[];
+        gpx_tracks?: GpxRouteTrack[];
+        water_bodies?: WaterBody[];
+        favorite_ids?: string[];
+        depth_points_by_wb?: Record<string, BathymetryPoint[]>;
+      };
+      if (!parsed || typeof parsed !== 'object') {
+        setBackupError('Некорректный формат JSON-копии.');
+        return;
+      }
+      const res = await onImportBackupData(parsed);
+      await refreshStorageStats();
+      setBackupMsg(
+        `Восстановлено на устройство: ${res.reportsCount} отчётов, ${res.tracksCount} GPX-треков, ${res.waterBodiesCount} водоёмов.`
+      );
+    } catch {
+      setBackupError('Не удалось прочитать файл резервной копии.');
+    }
+  };
+
+  const handleSaveLocalProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = profileNickname.trim() || 'Рыбак';
+    await onUpdateLocalProfile({ nickname: clean });
+    setProfileSavedMsg('Сохранено на устройстве');
+    setTimeout(() => setProfileSavedMsg(null), 2500);
+  };
+
+  const totalTracksKm = useMemo(
+    () => (gpxTracks.reduce((sum, t) => sum + (t.distance_m || 0), 0) / 1000).toFixed(1),
+    [gpxTracks]
+  );
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 pb-24 md:px-6 md:pb-10 space-y-6">
@@ -603,15 +656,15 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
             Дневник уловов и профиль
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Записи создаются даже без сети, попадают в очередь синхронизации IndexedDB и экспортируются в CSV / JSON.
+            Все отчёты, промеры глубин и GPX-треки хранятся автономно в локальной базе устройства (IndexedDB) без обязательной регистрации.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => onToggleManualOffline(!manualOffline)}
-            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               manualOffline
                 ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
@@ -624,7 +677,7 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
           <button
             type="button"
             onClick={exportCsv}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             Экспорт CSV
@@ -632,7 +685,7 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
           <button
             type="button"
             onClick={exportJson}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             JSON
@@ -673,21 +726,12 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
           </div>
         </div>
         <div className="col-span-2 rounded-2xl border border-slate-200 bg-white p-4 md:col-span-1 dark:border-slate-800 dark:bg-slate-900">
-          <div className="text-xs text-slate-500">Очередь синхронизации</div>
-          <div className="mt-1 flex items-center justify-between">
-            <span className="font-mono text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
-              {syncQueue.length}
-            </span>
-            {syncQueue.length > 0 && isOnline && (
-              <button
-                type="button"
-                onClick={onFlushSyncQueue}
-                className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2.5 py-1 text-xs font-semibold text-white"
-              >
-                <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                Синхронизировать
-              </button>
-            )}
+          <div className="text-xs text-slate-500">GPX-маршруты</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+            {gpxTracks.length}
+          </div>
+          <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
+            {totalTracksKm} км на устройстве
           </div>
         </div>
       </div>
@@ -1150,6 +1194,26 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            const xml = exportGpxTrackToXml(track);
+                            const blob = new Blob([xml], { type: 'application/gpx+xml;charset=utf-8' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = track.file_name.endsWith('.gpx') ? track.file_name : `${track.file_name}.gpx`;
+                            a.click();
+                            URL.revokeObjectURL(url);
+                          }}
+                          aria-label={`Скачать GPX-файл ${track.name}`}
+                          title="Скачать .gpx файл"
+                          className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>.gpx</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
                             void Promise.resolve(onDeleteGpxTrack(track.id)).then(() => refreshStorageStats());
                           }}
                           aria-label={`Удалить маршрут ${track.name}`}
@@ -1526,113 +1590,69 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
           </div>
         </div>
 
-        {/* Right Column: Profile & Auth */}
+        {/* Right Column: Standalone Local Profile */}
         <div className="lg:col-span-4 space-y-5">
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            {user ? (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="inline-flex items-center gap-1.5 text-base font-bold text-slate-900 dark:text-white">
-                      <UserCheck className="h-4 w-4 text-teal-600" aria-hidden="true" />
-                      {user.nickname}
-                    </div>
-                    <p className="text-xs text-slate-500">{user.email}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void onAuthLogout()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
-                  >
-                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                    Выйти
-                  </button>
-                </div>
-
+          <div
+            data-testid="local-angler-profile-card"
+            className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+          >
+            <form onSubmit={(e) => void handleSaveLocalProfile(e)} className="space-y-4">
+              <div className="flex items-start justify-between gap-2">
                 <div>
-                  <label htmlFor="profile-privacy" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Приватность меток по умолчанию
-                  </label>
-                  <select
-                    id="profile-privacy"
-                    value={user.privacy_default}
-                    onChange={(e) => void onUpdatePrivacy(e.target.value as ReportVisibility)}
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-800"
-                  >
-                    <option value="public">Всем пользователям</option>
-                    <option value="friends">Только друзьям</option>
-                    <option value="private">Скрыть точку по умолчанию</option>
-                  </select>
+                  <div className="inline-flex items-center gap-1.5 text-base font-bold text-slate-900 dark:text-white">
+                    <UserCheck className="h-4 w-4 text-teal-600 shrink-0" aria-hidden="true" />
+                    <span>Локальный профиль</span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    Автономное хранение на устройстве без серверной синхронизации
+                  </p>
                 </div>
               </div>
-            ) : (
-              <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                    {authMode === 'login' ? 'Вход в аккаунт' : 'Регистрация'}
-                  </h2>
+
+              <div>
+                <label htmlFor="local-profile-nick" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Имя или позывной в дневнике
+                </label>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    id="local-profile-nick"
+                    type="text"
+                    value={profileNickname}
+                    onChange={(e) => setProfileNickname(e.target.value)}
+                    placeholder="Рыбак"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
                   <button
-                    type="button"
-                    onClick={() => setAuthMode(authMode === 'login' ? 'register' : 'login')}
-                    className="text-xs font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                    type="submit"
+                    data-testid="save-local-profile-btn"
+                    className="min-h-[38px] shrink-0 rounded-xl bg-sky-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-800"
                   >
-                    {authMode === 'login' ? 'Создать профиль' : 'Уже есть аккаунт'}
+                    Сохранить
                   </button>
                 </div>
-
-                {authError && <p className="text-xs font-medium text-rose-700">{authError}</p>}
-
-                {authMode === 'register' && (
-                  <div>
-                    <label htmlFor="auth-nick" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-                      Никнейм рыбака
-                    </label>
-                    <input
-                      id="auth-nick"
-                      type="text"
-                      value={nickname}
-                      onChange={(e) => setNickname(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-                    />
-                  </div>
+                {profileSavedMsg && (
+                  <p className="mt-1 text-[11px] font-medium text-teal-700 dark:text-teal-400">
+                    {profileSavedMsg}
+                  </p>
                 )}
+              </div>
 
-                <div>
-                  <label htmlFor="auth-email" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Email
-                  </label>
-                  <input
-                    id="auth-email"
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="auth-pass" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Пароль
-                  </label>
-                  <input
-                    id="auth-pass"
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className="min-h-[44px] w-full rounded-xl bg-slate-900 py-2 text-sm font-semibold text-white hover:bg-slate-800 dark:bg-sky-700"
+              <div>
+                <label htmlFor="profile-privacy" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Видимость новых точек на карте
+                </label>
+                <select
+                  id="profile-privacy"
+                  value={user.privacy_default}
+                  onChange={(e) => void onUpdateLocalProfile({ privacy_default: e.target.value as ReportVisibility })}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-800"
                 >
-                  {authMode === 'login' ? 'Войти' : 'Зарегистрироваться'}
-                </button>
-                <p className="text-[11px] text-slate-500">
-                  Демо-доступ предзаполнен: angler@fishcast.ru / fishcast2026
-                </p>
-              </form>
-            )}
+                  <option value="private">Только на этом устройстве (приватно)</option>
+                  <option value="public">Показывать на моей карте водоёмов</option>
+                  <option value="friends">Только для доверенного списка</option>
+                </select>
+              </div>
+            </form>
           </div>
 
           {/* Settings Heading */}
@@ -2088,6 +2108,44 @@ export const DiaryAndProfile: React.FC<DiaryAndProfileProps> = ({
                 </dd>
               </div>
             </dl>
+
+            {/* Full Device Backup Export / Import (JSON) */}
+            <div className="border-t border-slate-100 pt-3 dark:border-slate-800 space-y-2">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                Полная резервная копия устройства
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Переносите все уловы, промеры глубин, GPX-треки и профиль одним JSON-файлом.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="export-full-backup-btn"
+                  onClick={() => void exportFullBackup()}
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Скачать копию
+                </button>
+                <label className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Восстановить</span>
+                  <input
+                    data-testid="import-full-backup-input"
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={(e) => void handleImportBackup(e)}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+              {backupMsg && (
+                <p className="text-[11px] font-medium text-teal-700 dark:text-teal-400">{backupMsg}</p>
+              )}
+              {backupError && (
+                <p className="text-[11px] font-medium text-rose-700 dark:text-rose-400">{backupError}</p>
+              )}
+            </div>
           </section>
         </div>
       </div>

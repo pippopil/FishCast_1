@@ -47,6 +47,10 @@ import {
   discoverNearbyWaterBodiesViaGooglePlaces,
   searchWaterBodiesViaGooglePlaces,
 } from './src/server/googlePlaces.ts';
+import {
+  TacticalBriefPayloadSchema,
+  generateTacticalBriefViaGemini,
+} from './src/server/geminiBrief.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_SECRET = process.env.SESSION_SECRET || 'fishcast-dev-session-secret';
@@ -1485,6 +1489,23 @@ async function startServer() {
     }
     const result = await recognizeFishPhotoViaGemini(parsed.data);
     return res.json(result);
+  });
+
+  // --- Deep AI Bathymetry & Bite Tactical Brief (Gemini API) ---
+  app.post('/api/v1/ai/tactical-brief', async (req, res) => {
+    const parsed = TacticalBriefPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Недостаточно параметров рельефа для анализа.' });
+    }
+    try {
+      const brief = await generateTacticalBriefViaGemini(parsed.data);
+      if (!brief) {
+        return res.status(503).json({ error: 'Gemini AI ключ не настроен — работает локальный гидро-ИИ.' });
+      }
+      return res.json({ brief });
+    } catch {
+      return res.status(503).json({ error: 'Gemini AI временно недоступен — используется локальный гидро-ИИ.' });
+    }
   });
 
   // --- Vite middleware or static dist ---

@@ -1005,3 +1005,124 @@ export async function detectUserLocation(options?: {
   const attempt = await detectUserLocationDetailed(options);
   return attempt.fix;
 }
+
+export interface LiveGpsSample {
+  lat: number;
+  lng: number;
+  accuracy_m: number;
+  ele_m: number | null;
+  timestampMs: number;
+}
+
+export interface LiveGpsWatchHandle {
+  stop: () => void;
+}
+
+/**
+ * Starts a continuous live GPS watcher for in-app route recording.
+ * - On Android Capacitor: uses direct LocationManager (`NativeGps`) polling to avoid GMS crashes offline.
+ * - On Web / Desktop / iOS: uses `navigator.geolocation.watchPosition` with `enableHighAccuracy: true`.
+ */
+export function startLiveLocationWatch(callbacks: {
+  onSample: (sample: LiveGpsSample) => void;
+  onError?: (code: GeolocationErrorCode, message: string) => void;
+  intervalMs?: number;
+}): LiveGpsWatchHandle {
+  let stopped = false;
+  let watchId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  if (isAndroidCapacitor()) {
+    const pollMs = callbacks.intervalMs ?? 3000;
+    const pollLoop = async () => {
+      if (stopped) return;
+      try {
+        const res = await resolveAndroidDirectLocation(true, 6500, true);
+        if (stopped) return;
+        if (res.fix) {
+          callbacks.onSample({
+            lat: res.fix.coords.lat,
+            lng: res.fix.coords.lng,
+            accuracy_m: res.fix.accuracy_m ?? 15,
+            ele_m: null,
+            timestampMs: res.fix.timestamp ?? Date.now(),
+          });
+        } else if (res.errorCode && (res.errorCode === 'permission_denied' || res.errorCode === 'location_disabled')) {
+          const desc = describeGeolocationError(res.errorCode);
+          callbacks.onError?.(res.errorCode, desc.title);
+          return;
+        }
+      } catch {
+        // Transient read timeout; keep watching on next interval
+      }
+      if (!stopped) {
+        timerId = setTimeout(pollLoop, pollMs);
+      }
+    };
+    void pollLoop();
+    return {
+      stop: () => {
+        stopped = true;
+        if (timerId) clearTimeout(timerId);
+      },
+    };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.geolocation) {
+    try {
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          if (stopped) return;
+          const coords = pos.coords;
+          const lat = coords.latitude;
+          const lng = coords.longitude;
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          const accuracy_m = Math.round(coords.accuracy || 15);
+          saveGpsOrigin({ lat, lng }, accuracy_m);
+          callbacks.onSample({
+            lat,
+            lng,
+            accuracy_m,
+            ele_m: typeof coords.altitude === 'number' && Number.isFinite(coords.altitude) ? coords.altitude : null,
+            timestampMs: pos.timestamp || Date.now(),
+          });
+        },
+        (err) => {
+          if (stopped) return;
+          const code: GeolocationErrorCode =
+            err.code === 1
+              ? 'permission_denied'
+              : err.code === 3
+                ? 'timeout'
+                : 'position_unavailable';
+          const desc = describeGeolocationError(code);
+          callbacks.onError?.(code, desc.title);
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 0,
+          timeout: 15000,
+        }
+      );
+    } catch {
+      callbacks.onError?.('position_unavailable', 'Не удалось запустить GPS-трекинг.');
+    }
+  } else {
+    callbacks.onError?.('unsupported', 'Геолокация не поддерживается на устройстве.');
+  }
+
+  return {
+    stop: () => {
+      stopped = true;
+      if (watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+        try {
+          navigator.geolocation.clearWatch(watchId);
+        } catch {
+          // ignore
+        }
+      }
+      if (timerId) clearTimeout(timerId);
+    },
+  };
+}
+
