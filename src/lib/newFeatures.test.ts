@@ -16,6 +16,35 @@ import {
 import { parseGpxRouteTrack } from './gpxParser';
 import { GPSFilter } from './geolocation';
 import { parseGeminiBriefJson } from '../server/geminiBrief';
+import {
+  buildDepthSlicePresets,
+  buildThermocline3dGrid,
+  depthToWorldY,
+  getTemperatureScaleBounds,
+  interpolateLayerAtDepth,
+  temperatureToHex,
+} from './thermocline3d';
+import {
+  buildAnnualThermoclineTimeline,
+  estimateMonthlySurfaceWaterTempC,
+  evaluateSeasonalBathymetryIntel,
+  formatFractionalMonthRu,
+  wrapMonthPos,
+} from './seasonalThermocline';
+import { buildHypsographicCurve } from './hypsography';
+import {
+  computeCastLineCrossSection,
+  computeCastLineEndpoints,
+  getCastLinePresets,
+} from './castLineSlice';
+import {
+  deriveDefaultIceInputs,
+  simulateIceGrowthAndSafety,
+} from './iceSafety';
+import {
+  buildSeasonalIceTimeline,
+  getHydroDecadeIndexFromDate,
+} from './seasonalIce';
 import type {
   BathymetryPoint,
   BiteForecastResponse,
@@ -164,6 +193,84 @@ test('analyzeBathymetryIntelligence distinguishes flowing river mixing vs winter
   assert.equal(winterIntel.thermocline_status, 'winter_inverse');
   assert.ok(winterIntel.thermocline_depth_m !== null && winterIntel.thermocline_depth_m > 2.4);
   assert.ok(winterIntel.lure_weight_advice.includes('балансир') || winterIntel.lure_weight_advice.includes('виб'));
+  assert.ok(winterIntel.thermocline_profile.bottom_temp_c > winterIntel.thermocline_profile.surface_temp_c);
+  assert.equal(
+    winterIntel.thermocline_profile.points_above_count +
+      winterIntel.thermocline_profile.points_in_band_count +
+      winterIntel.thermocline_profile.points_below_count,
+    sampleDepthPoints.length
+  );
+});
+
+test('thermocline_profile reflects bathymetry point distribution, oxygen drop, and water temperature simulation', () => {
+  const summerIntel = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+  });
+
+  const p = summerIntel.thermocline_profile;
+  assert.equal(p.bathymetry_points_used, sampleDepthPoints.length);
+  assert.equal(p.surface_temp_c, 21.5);
+  assert.ok(p.bottom_temp_c < p.surface_temp_c - 2.5);
+  assert.ok(p.thermocline_top_m !== null && p.thermocline_bottom_m !== null && p.thermocline_depth_m !== null);
+  assert.ok(p.thermocline_top_m < p.thermocline_depth_m && p.thermocline_depth_m < p.thermocline_bottom_m);
+  assert.ok(p.peak_gradient_c_per_m >= 1.2);
+  assert.equal(p.zones.length, 3);
+  assert.equal(
+    p.points_above_count + p.points_in_band_count + p.points_below_count,
+    sampleDepthPoints.length
+  );
+
+  // Oxygen must be lower in summer hypolimnion than in epilimnion
+  const epiLayer = p.layers[0];
+  const hypoLayer = p.layers[p.layers.length - 1];
+  assert.ok(hypoLayer.temp_c < epiLayer.temp_c);
+  assert.ok(hypoLayer.oxygen_mg_l < epiLayer.oxygen_mg_l);
+
+  // Adding deep bathymetric measurements updates max depth and bottom cooling
+  const deeperIntel = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: [
+      ...sampleDepthPoints,
+      {
+        id: 'dp-deep',
+        water_body_id: 'wb-test-res',
+        lat: 56.016,
+        lng: 36.856,
+        depth_m: 15.0,
+        source: 'sonar',
+        confidence: 0.95,
+        created_at: '2026-07-02T00:00:00Z',
+      },
+    ],
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+  });
+  assert.equal(deeperIntel.max_depth_m, 15.0);
+  assert.ok(deeperIntel.thermocline_profile.bottom_temp_c < p.bottom_temp_c);
+
+  // Simulating autumn cooling (9.5C) switches to isothermal mixing with high bottom oxygen
+  const autumnSim = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+    waterTempOverrideC: 9.5,
+  });
+  assert.equal(autumnSim.thermocline_status, 'mixing');
+  assert.equal(autumnSim.thermocline_profile.thermocline_depth_m, null);
+  assert.ok(autumnSim.thermocline_profile.zones[2].avg_oxygen_mg_l >= 8.5);
 });
 
 test('buildLocalAiTacticalBrief produces deterministic offline brief incorporating forecast peaks and catch reports', () => {
@@ -378,3 +485,465 @@ test('trackRecorder filters GPS jitter/teleports, pauses without counting paused
     assert.ok(reparsed.track.distance_m >= 100);
   }
 });
+
+test('thermocline3d builds basin grid from measured bathymetry points and parametric fallback', () => {
+  const summerIntel = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+    waterTempOverrideC: 22.0,
+  });
+
+  const grid = buildThermocline3dGrid({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    profile: summerIntel.thermocline_profile,
+    gridSize: 16,
+  });
+
+  assert.equal(grid.depths.length, 16 * 16);
+  assert.equal(grid.hasMeasuredPoints, true);
+  assert.equal(grid.soundings.length, sampleDepthPoints.length);
+  for (let i = 0; i < grid.depths.length; i += 1) {
+    assert.ok(grid.depths[i] >= 0.25 && grid.depths[i] <= grid.maxDepthM + 0.01);
+  }
+  assert.ok(grid.maxTempC > grid.minTempC);
+
+  // Parametric fallback when no measured depth points exist
+  const riverBody: WaterBody = {
+    ...baseWaterBody,
+    id: 'wb-river-fallback',
+    type: 'river',
+    max_depth_m: 6.5,
+  };
+  const fallbackGrid = buildThermocline3dGrid({
+    waterBody: riverBody,
+    depthPoints: [],
+    profile: summerIntel.thermocline_profile,
+    gridSize: 12,
+  });
+  assert.equal(fallbackGrid.depths.length, 12 * 12);
+  assert.equal(fallbackGrid.hasMeasuredPoints, false);
+  assert.equal(fallbackGrid.soundings.length, 0);
+});
+
+test('thermocline3d depth slice interpolation, world Y mapping, presets, and color ramp', () => {
+  const summerIntel = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+    waterTempOverrideC: 22.0,
+  });
+  const profile = summerIntel.thermocline_profile;
+
+  const ySurface = depthToWorldY(0, profile.max_depth_m, 3.2);
+  const yBottom = depthToWorldY(profile.max_depth_m, profile.max_depth_m, 3.2);
+  assert.ok(ySurface > yBottom);
+  assert.equal(Number(ySurface.toFixed(2)), 1.6);
+  assert.equal(Number(yBottom.toFixed(2)), -1.6);
+
+  const surfaceSample = interpolateLayerAtDepth(profile, 0);
+  const bottomSample = interpolateLayerAtDepth(profile, profile.max_depth_m);
+  assert.ok(surfaceSample.tempC > bottomSample.tempC);
+  assert.ok(surfaceSample.oxygenMgL >= bottomSample.oxygenMgL);
+
+  const presets = buildDepthSlicePresets(profile, summerIntel.target_depth_band_m);
+  assert.equal(presets[0].id, 'all');
+  assert.equal(presets[0].depthM, null);
+  assert.ok(presets.some((p) => p.kind === 'surface' && p.depthM === 0));
+  assert.ok(presets.some((p) => p.kind === 'thermocline'));
+  assert.ok(presets.some((p) => p.kind === 'bottom'));
+
+  const bounds = getTemperatureScaleBounds(profile);
+  const coldHex = temperatureToHex(bounds.minTempC, bounds.minTempC, bounds.maxTempC);
+  const hotHex = temperatureToHex(bounds.maxTempC, bounds.minTempC, bounds.maxTempC);
+  assert.match(coldHex, /^#[0-9a-f]{6}$/);
+  assert.match(hotHex, /^#[0-9a-f]{6}$/);
+  assert.notEqual(coldHex, hotHex);
+});
+
+test('seasonalThermocline wraps fractional months, formats Russian labels, and models winter-summer-turnover cycle', () => {
+  assert.equal(wrapMonthPos(13.25), 1.25);
+  assert.equal(Number(wrapMonthPos(0.5).toFixed(2)), 12.5);
+  assert.equal(formatFractionalMonthRu(1.1), 'Январь · начало');
+  assert.equal(formatFractionalMonthRu(7.5), 'Июль · середина');
+  assert.equal(formatFractionalMonthRu(12.9), 'Декабрь · конец');
+
+  const janTemp = estimateMonthlySurfaceWaterTempC({
+    monthPos: 1.5,
+    waterBodyType: 'reservoir',
+    lat: 56.0,
+    maxDepthM: 12.4,
+  });
+  const julTemp = estimateMonthlySurfaceWaterTempC({
+    monthPos: 7.5,
+    waterBodyType: 'reservoir',
+    lat: 56.0,
+    maxDepthM: 12.4,
+  });
+  assert.ok(janTemp < 3.5);
+  assert.ok(julTemp > 18.0);
+
+  const timeline = buildAnnualThermoclineTimeline({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+  });
+
+  assert.equal(timeline.months.length, 12);
+  assert.ok(timeline.iceMonthsCount >= 2);
+  assert.ok(timeline.stratifiedMonthsCount >= 2);
+  assert.ok(timeline.peakSummerMonth >= 6 && timeline.peakSummerMonth <= 8);
+  assert.ok(timeline.annualTempBounds.maxTempC - timeline.annualTempBounds.minTempC >= 12);
+
+  // Verify fixed annual color scale stays locked inside 3D grid builder
+  const winterSnap = evaluateSeasonalBathymetryIntel({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    monthPos: 1.5,
+  });
+  assert.equal(winterSnap.regime, 'ice');
+  const winterGrid = buildThermocline3dGrid({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    profile: winterSnap.intel.thermocline_profile,
+    gridSize: 10,
+    tempScaleOverride: timeline.annualTempBounds,
+  });
+  assert.equal(winterGrid.minTempC, timeline.annualTempBounds.minTempC);
+  assert.equal(winterGrid.maxTempC, timeline.annualTempBounds.maxTempC);
+
+  // Continuous fractional transition should shift water temperature smoothly
+  const mayEarly = evaluateSeasonalBathymetryIntel({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    monthPos: 5.1,
+  });
+  const mayLate = evaluateSeasonalBathymetryIntel({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    monthPos: 5.9,
+  });
+  assert.ok(mayLate.surfaceTempC > mayEarly.surfaceTempC);
+});
+
+test('seasonalThermocline distinguishes flowing river mixing from stratified deep reservoir', () => {
+  const riverBody: WaterBody = {
+    ...baseWaterBody,
+    id: 'wb-season-river',
+    type: 'river',
+    max_depth_m: 6.5,
+  };
+  const riverJuly = evaluateSeasonalBathymetryIntel({
+    waterBody: riverBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    monthPos: 7.5,
+  });
+  assert.equal(riverJuly.intel.thermocline_profile.status, 'mixing');
+  assert.equal(riverJuly.intel.thermocline_profile.thermocline_depth_m, null);
+
+  const lakeJuly = evaluateSeasonalBathymetryIntel({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    monthPos: 7.5,
+  });
+  assert.equal(lakeJuly.intel.thermocline_profile.status, 'stratified');
+  assert.ok(lakeJuly.intel.thermocline_profile.thermocline_depth_m !== null);
+});
+
+test('hypsography builds monotonically decreasing cumulative curve, 100% area bands, volume, and thermocline share', () => {
+  const summerIntel = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+    waterTempOverrideC: 22.0,
+  });
+
+  const hypso = buildHypsographicCurve({
+    waterBody: { ...baseWaterBody, area_ha: 120 },
+    depthPoints: sampleDepthPoints,
+    profile: summerIntel.thermocline_profile,
+    gridSize: 20,
+  });
+
+  assert.equal(hypso.totalAreaHa, 120);
+  assert.ok(hypso.bands.length >= 3);
+  const sumPct = hypso.bands.reduce((acc, b) => acc + b.areaPct, 0);
+  assert.ok(sumPct >= 98.5 && sumPct <= 101.5, `Expected bands sum ~100%, got ${sumPct}`);
+
+  assert.equal(hypso.curve[0].cumulativeAreaPct, 100);
+  assert.equal(hypso.curve[hypso.curve.length - 1].cumulativeAreaPct, 0);
+  for (let i = 1; i < hypso.curve.length; i += 1) {
+    assert.ok(hypso.curve[i].cumulativeAreaPct <= hypso.curve[i - 1].cumulativeAreaPct + 0.01);
+  }
+
+  assert.ok(hypso.meanDepthM > 0 && hypso.meanDepthM <= hypso.maxDepthM);
+  assert.ok(hypso.volumeMlnM3 > 0);
+  assert.ok(
+    hypso.thermoclineSubmergedAreaPct !== null &&
+      hypso.thermoclineSubmergedAreaPct >= 0 &&
+      hypso.thermoclineSubmergedAreaPct <= 100
+  );
+  assert.equal(hypso.hasMeasuredPoints, true);
+});
+
+test('castLineSlice computes chord endpoints, cross-section profiles, presets, and steepest break edges', () => {
+  const summerIntel = analyzeBathymetryIntelligence({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    prospectiveZones: sampleZones,
+    weather: summerWeather,
+    species: zanderSpecies,
+    month: 7,
+    regime: 'open_water',
+    waterTempOverrideC: 22.0,
+  });
+
+  const grid = buildThermocline3dGrid({
+    waterBody: baseWaterBody,
+    depthPoints: sampleDepthPoints,
+    profile: summerIntel.thermocline_profile,
+    gridSize: 20,
+  });
+
+  const presets = getCastLinePresets(grid);
+  assert.ok(presets.length >= 4);
+  assert.equal(presets[0].id, 'pit');
+
+  const weEndpoints = computeCastLineEndpoints(grid.halfSpan, { azimuthDeg: 90, offsetNorm: 0 });
+  assert.ok(weEndpoints.startWorld.x < 0 && weEndpoints.endWorld.x > 0);
+
+  const snSection = computeCastLineCrossSection(
+    grid,
+    { azimuthDeg: 0, offsetNorm: 0 },
+    summerIntel.thermocline_profile,
+    30
+  );
+  const pitSection = computeCastLineCrossSection(
+    grid,
+    presets[0].spec,
+    summerIntel.thermocline_profile,
+    30
+  );
+
+  assert.equal(snSection.samples.length, 31);
+  assert.ok(snSection.lengthM > 0);
+  assert.ok(pitSection.maxDepthM >= snSection.maxDepthM - 0.5);
+  assert.ok(pitSection.recommendedJigLabel.includes('г'));
+  for (const s of pitSection.samples) {
+    assert.ok(s.depthM >= 0.1 && s.depthM <= grid.maxDepthM + 0.05);
+  }
+});
+
+test('iceSafety models Stefan-Ashton snow insulation, current/structure factors, and load verdicts', () => {
+  const calmLake = {
+    ...baseWaterBody,
+    type: 'lake' as const,
+    connected_to: null,
+  };
+  const river = {
+    ...baseWaterBody,
+    type: 'river' as const,
+    connected_to: 'volga',
+  };
+
+  const coldDays = Array(7).fill(-12);
+  const labels = coldDays.map((_, i) => `Д${i + 1}`);
+  const dates = coldDays.map(() => null);
+
+  const bareResult = simulateIceGrowthAndSafety({
+    waterBody: calmLake,
+    inputs: {
+      initialIceCm: 6,
+      snowDepthCm: 0,
+      snowDensity: 'fluffy',
+      iceStructure: 'clear',
+      flowCondition: 'calm',
+      forecastDays: 7,
+      dailyTempsC: coldDays,
+      dayLabels: labels,
+      dayDates: dates,
+      dataSourceLabel: 'test',
+    },
+  });
+
+  const snowResult = simulateIceGrowthAndSafety({
+    waterBody: calmLake,
+    inputs: {
+      initialIceCm: 6,
+      snowDepthCm: 25,
+      snowDensity: 'fluffy',
+      iceStructure: 'clear',
+      flowCondition: 'calm',
+      forecastDays: 7,
+      dailyTempsC: coldDays,
+      dayLabels: labels,
+      dayDates: dates,
+      dataSourceLabel: 'test',
+    },
+  });
+
+  // Heavy fluffy snow severely slows ice growth compared to bare clear ice
+  assert.ok(bareResult.finalRawIceCm > snowResult.finalRawIceCm + 6);
+  assert.ok(bareResult.finalEffectiveIceCm >= 15);
+  assert.equal(bareResult.loads.find((l) => l.id === 'solo')?.status, 'allowed');
+  assert.equal(snowResult.hasSnowInsulation, true);
+  assert.ok(snowResult.warnings.length >= 1);
+
+  // Flowing river and white snow ice yield much lower effective bearing thickness
+  const weakRiverResult = simulateIceGrowthAndSafety({
+    waterBody: river,
+    inputs: {
+      initialIceCm: 14,
+      snowDepthCm: 4,
+      snowDensity: 'compacted',
+      iceStructure: 'white_snow',
+      flowCondition: 'strong_current',
+      forecastDays: 7,
+      dailyTempsC: Array(7).fill(-5),
+      dayLabels: labels,
+      dayDates: dates,
+      dataSourceLabel: 'test',
+    },
+  });
+
+  assert.ok(weakRiverResult.combinedSafetyFactor < 0.5);
+  assert.equal(weakRiverResult.safetyLevel, 'danger');
+  assert.equal(weakRiverResult.loads.find((l) => l.id === 'group')?.status, 'forbidden');
+});
+
+test('iceSafety handles thaw melting snow before ice, spring softening, and hourly weather defaults', () => {
+  const thawWithSnow = simulateIceGrowthAndSafety({
+    waterBody: baseWaterBody,
+    inputs: {
+      initialIceCm: 18,
+      snowDepthCm: 10,
+      snowDensity: 'wet',
+      iceStructure: 'layered',
+      flowCondition: 'calm',
+      forecastDays: 7,
+      dailyTempsC: [4, 4, 4, 4, 4, 4, 4],
+      dayLabels: ['Д1', 'Д2', 'Д3', 'Д4', 'Д5', 'Д6', 'Д7'],
+      dayDates: Array(7).fill(null),
+      dataSourceLabel: 'test',
+    },
+  });
+
+  assert.equal(thawWithSnow.isThawing, true);
+  assert.ok(thawWithSnow.finalSnowCm < 10);
+  assert.ok(thawWithSnow.finalRawIceCm < 18);
+  assert.ok(thawWithSnow.springSofteningFactor < 0.7);
+  assert.ok(thawWithSnow.warnings.some((w) => /оттепел/i.test(w)));
+
+  const winterDefaults = deriveDefaultIceInputs({
+    waterBody: { ...baseWaterBody, type: 'lake', connected_to: null },
+    weather: {
+      ...summerWeather,
+      air_temp_c: -8,
+      avg_air_temp_7d_c: -10,
+      avg_air_temp_14d_c: -7,
+      hourly: [
+        { time: '2026-01-10T06:00', temp_c: -12, pressure_hpa: 1015, wind_speed_ms: 2, wind_direction_deg: 0, cloud_cover_pct: 50, precipitation_mm: 0 },
+        { time: '2026-01-10T18:00', temp_c: -8, pressure_hpa: 1015, wind_speed_ms: 2, wind_direction_deg: 0, cloud_cover_pct: 50, precipitation_mm: 0 },
+        { time: '2026-01-11T12:00', temp_c: -6, pressure_hpa: 1014, wind_speed_ms: 3, wind_direction_deg: 90, cloud_cover_pct: 70, precipitation_mm: 0 },
+      ],
+    },
+    forecast: null,
+    forecastDays: 7,
+    now: new Date('2026-01-10T09:00:00Z'),
+  });
+
+  assert.equal(winterDefaults.dailyTempsC.length, 7);
+  assert.equal(winterDefaults.dailyTempsC[0], -10);
+  assert.equal(winterDefaults.dailyTempsC[1], -6);
+  assert.ok(winterDefaults.initialIceCm > 5);
+});
+
+test('seasonalIce builds 36 hydrological decades, reflects latitude/flow/snow regimes, and orders milestones', () => {
+  assert.equal(getHydroDecadeIndexFromDate(new Date('2026-10-05T12:00:00Z')), 0);
+  assert.equal(getHydroDecadeIndexFromDate(new Date('2026-01-15T12:00:00Z')), 10);
+  assert.equal(getHydroDecadeIndexFromDate(new Date('2026-09-25T12:00:00Z')), 35);
+
+  const northernLake = {
+    ...baseWaterBody,
+    type: 'lake' as const,
+    connected_to: null,
+    center: { lat: 60.2, lng: 30.3 },
+  };
+  const southernPond = {
+    ...baseWaterBody,
+    type: 'pond' as const,
+    connected_to: null,
+    center: { lat: 46.5, lng: 48.0 },
+  };
+  const centralRiver = {
+    ...baseWaterBody,
+    type: 'river' as const,
+    connected_to: 'oka',
+    center: { lat: 55.7, lng: 37.6 },
+  };
+  const centralLake = {
+    ...baseWaterBody,
+    type: 'lake' as const,
+    connected_to: null,
+    center: { lat: 55.7, lng: 37.6 },
+  };
+
+  const northTl = buildSeasonalIceTimeline({ waterBody: northernLake, weather: null, snowRegime: 'normal' });
+  const southTl = buildSeasonalIceTimeline({ waterBody: southernPond, weather: null, snowRegime: 'normal' });
+  const riverTl = buildSeasonalIceTimeline({ waterBody: centralRiver, weather: null, snowRegime: 'normal' });
+  const lowSnowTl = buildSeasonalIceTimeline({ waterBody: centralLake, weather: null, snowRegime: 'low' });
+  const heavySnowTl = buildSeasonalIceTimeline({ waterBody: centralLake, weather: null, snowRegime: 'heavy' });
+
+  assert.equal(northTl.decades.length, 36);
+  assert.equal(northTl.decades[0].shortLabel, 'Окт I');
+  assert.equal(northTl.decades[35].shortLabel, 'Сен III');
+
+  // Latitude contrast: northern lake freezes thicker and longer than southern Astrakhan water
+  assert.ok(northTl.maxRawIceCm > southTl.maxRawIceCm + 20);
+  assert.ok(northTl.totalIceDecades > southTl.totalIceDecades);
+
+  // Flow contrast: flowing river yields significantly weaker effective ice than calm lake
+  assert.ok(lowSnowTl.maxEffectiveIceCm > riverTl.maxEffectiveIceCm);
+
+  // Snow insulation contrast: heavy snow accumulates more snow and grows thinner ice
+  assert.ok(heavySnowTl.maxSnowCm > lowSnowTl.maxSnowCm + 15);
+  assert.ok(lowSnowTl.maxRawIceCm > heavySnowTl.maxRawIceCm);
+
+  // Milestones strictly ordered for Central Russia lake
+  assert.ok(lowSnowTl.freezeUpIndex !== null);
+  assert.ok(lowSnowTl.peakIceIndex !== null && lowSnowTl.peakIceIndex > lowSnowTl.freezeUpIndex!);
+  assert.ok(lowSnowTl.iceFreeIndex !== null && lowSnowTl.iceFreeIndex > lowSnowTl.peakIceIndex!);
+});
+
+
+

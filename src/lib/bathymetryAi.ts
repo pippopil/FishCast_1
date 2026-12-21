@@ -7,6 +7,9 @@ import type {
   CatchReport,
   FishSpecies,
   ProspectiveZone,
+  ThermoclineLayerPoint,
+  ThermoclineProfile,
+  ThermoclineZoneSummary,
   WaterBody,
   WeatherSnapshot,
 } from './types';
@@ -37,6 +40,56 @@ function getWindwardShoreDescription(deg: number): string {
   return sectors[idx];
 }
 
+function formatRuNum(n: number, digits = 1): string {
+  return n.toFixed(digits).replace('.', ',');
+}
+
+function clarityLabelRu(clarity: WaterBody['water_clarity']): string {
+  if (clarity === 'clear') return 'Прозрачная (глубокий прогрев)';
+  if (clarity === 'murky') return 'Мутная (поверхностный прогрев)';
+  return 'Умеренная прозрачность';
+}
+
+function computeOxygenMgL(params: {
+  tempC: number;
+  depthM: number;
+  maxDepth: number;
+  status: BathymetryIntelligence['thermocline_status'];
+  thermoclineBottomM: number | null;
+  vegetationIndex: WaterBody['vegetation_index'];
+  waterBodyType: WaterBody['type'];
+}): number {
+  const { tempC, depthM, maxDepth, status, thermoclineBottomM, vegetationIndex, waterBodyType } = params;
+  // Standard cold/warm fresh-water oxygen saturation approximation
+  const sat = clamp(14.55 - 0.37 * tempC + 0.0048 * tempC * tempC, 7.0, 14.2);
+
+  if (status === 'mixing' || status === 'shallow_uniform') {
+    const gentleDrop = waterBodyType === 'river' ? 0.96 : clamp(0.95 - (depthM / Math.max(1, maxDepth)) * 0.08, 0.84, 0.96);
+    return round1(sat * gentleDrop);
+  }
+
+  if (status === 'winter_inverse') {
+    const nearMudRatio = clamp(depthM / Math.max(1, maxDepth), 0, 1);
+    const algalPenalty = vegetationIndex === 'algal_bloom' ? 0.24 : vegetationIndex === 'moderate' ? 0.12 : 0.05;
+    const depthFactor =
+      waterBodyType === 'river'
+        ? 0.92
+        : clamp(0.93 - Math.pow(nearMudRatio, 1.8) * (0.22 + algalPenalty), 0.32, 0.94);
+    return round1(sat * depthFactor);
+  }
+
+  // Summer stratified: rich epilimnion, steep drop through thermocline into hypoxic hypolimnion
+  const bottomLimit = thermoclineBottomM ?? maxDepth * 0.6;
+  const algalHypoxia = vegetationIndex === 'algal_bloom' ? 0.22 : vegetationIndex === 'moderate' ? 0.42 : 0.58;
+  if (depthM <= Math.max(0.5, bottomLimit - 1.2)) {
+    return round1(sat * 0.95);
+  }
+  const belowSpan = Math.max(0.8, maxDepth - bottomLimit + 1.2);
+  const ratio = clamp((depthM - (bottomLimit - 1.2)) / belowSpan, 0, 1);
+  const factor = 0.95 - ratio * (0.95 - algalHypoxia);
+  return round1(clamp(sat * factor, 1.2, 13.8));
+}
+
 export function analyzeBathymetryIntelligence(params: {
   waterBody: WaterBody;
   depthPoints: BathymetryPoint[];
@@ -45,6 +98,8 @@ export function analyzeBathymetryIntelligence(params: {
   species: FishSpecies | null;
   month: number;
   regime?: 'open_water' | 'ice';
+  waterTempOverrideC?: number | null;
+  estimatedWaterTempC?: number | null;
 }): BathymetryIntelligence {
   const {
     waterBody,
@@ -53,14 +108,28 @@ export function analyzeBathymetryIntelligence(params: {
     weather,
     species,
     month,
-    regime = month === 12 || month <= 3 ? 'ice' : 'open_water',
+    waterTempOverrideC = null,
+    estimatedWaterTempC = null,
   } = params;
 
-  const waterTemp = weather?.water_temp_c ?? (regime === 'ice' ? 2.1 : 14.5);
+  const hasTempOverride = typeof waterTempOverrideC === 'number' && Number.isFinite(waterTempOverrideC);
+  const defaultRegime = params.regime ?? (month === 12 || month <= 3 ? 'ice' : 'open_water');
+  const waterTemp = round1(
+    hasTempOverride
+      ? clamp(waterTempOverrideC, -0.5, 30)
+      : estimatedWaterTempC ?? weather?.water_temp_c ?? (defaultRegime === 'ice' ? 2.1 : 14.5)
+  );
+  const regime: 'open_water' | 'ice' = hasTempOverride
+    ? waterTemp <= 3.5
+      ? 'ice'
+      : 'open_water'
+    : defaultRegime;
+
   const windDeg = weather?.wind_direction_deg ?? 225;
   const windMs = weather?.wind_speed_ms ?? 3.2;
 
-  const fallbackMax = waterBody.max_depth_m ?? (waterBody.type === 'reservoir' ? 8.5 : waterBody.type === 'river' ? 6.0 : 4.2);
+  const fallbackMax =
+    waterBody.max_depth_m ?? (waterBody.type === 'reservoir' ? 8.5 : waterBody.type === 'river' ? 6.0 : 4.2);
   const fallbackAvg = waterBody.avg_depth_m ?? round1(fallbackMax * 0.48);
 
   const depths = depthPoints.map((p) => p.depth_m).filter((d) => Number.isFinite(d) && d > 0);
@@ -130,7 +199,7 @@ export function analyzeBathymetryIntelligence(params: {
     {
       id: 'deep',
       label: 'Русловая яма',
-      depth_range_label: `5,0–${Math.max(5.5, maxDepth).toFixed(1).replace('.', ',')} м`,
+      depth_range_label: `5,0–${formatRuNum(Math.max(5.5, maxDepth))} м`,
       share_pct: deepPct,
       point_count: depths.length >= 3 ? deepCount : 0,
       role_note:
@@ -146,33 +215,80 @@ export function analyzeBathymetryIntelligence(params: {
       : maxG;
   }, 0);
 
-  // Thermocline & dissolved oxygen horizon modeling
+  // Bathymetry shape metrics feeding the thermocline model
+  const deepBasinCount = depths.filter((d) => d >= maxDepth * 0.55).length;
+  const deepBasinRatio = depths.length > 0 ? deepBasinCount / depths.length : 0.3;
+  const morphometricShelterShift =
+    deepBasinRatio >= 0.4 || steepestGradient >= 1.2
+      ? -0.3
+      : deepBasinRatio <= 0.2
+        ? 0.25
+        : 0;
+
+  // Thermocline & dissolved oxygen horizon modeling from bathymetry + surface water temperature
   let thermoclineDepth: number | null = null;
+  let thermoclineTop: number | null = null;
+  let thermoclineBottom: number | null = null;
   let thermoclineStatus: BathymetryIntelligence['thermocline_status'] = 'shallow_uniform';
-  let thermoclineNote = 'Глубина невелика — температура и кислород распределены равномерно по всему столбу.';
+  let thermoclineNote =
+    'Глубина невелика — температура и кислород распределены равномерно по всему столбу.';
+  let bottomTemp = waterTemp;
 
-  const isFlowingRiver = waterBody.type === 'river' && windMs >= 1;
+  const isFlowingRiver = waterBody.type === 'river' && windMs >= 0.8;
+  const activeMonth = hasTempOverride
+    ? waterTemp >= 14.5
+      ? 7
+      : waterTemp <= 3.5
+        ? 1
+        : 10
+    : month;
 
-  if (regime === 'ice' || waterTemp <= 4.2) {
+  if (regime === 'ice' || waterTemp <= 4.1) {
     thermoclineStatus = 'winter_inverse';
     if (maxDepth >= 4.0) {
-      thermoclineDepth = round1(clamp(maxDepth * 0.68, 2.5, maxDepth - 0.6));
-      thermoclineNote = `Зимняя обратная стратификация: у дна теплее (+3…+4°C), рабочий кислородный слой выше ${thermoclineDepth.toFixed(1).replace('.', ',')} м.`;
+      const basinFactor = clamp((avgDepth / Math.max(1, maxDepth)) * 0.16 + 0.58, 0.55, 0.75);
+      thermoclineDepth = round1(clamp(maxDepth * basinFactor, 2.5, maxDepth - 0.6));
+      const bandHalf = clamp(maxDepth * 0.11, 0.45, 1.2);
+      thermoclineTop = round1(Math.max(0.8, thermoclineDepth - bandHalf));
+      thermoclineBottom = round1(Math.min(maxDepth - 0.2, thermoclineDepth + bandHalf));
+      bottomTemp = round1(clamp(3.2 + Math.min(0.8, (maxDepth - 4) * 0.1), Math.max(waterTemp + 0.4, 2.6), 4.0));
+      thermoclineNote = `Зимняя обратная стратификация: подо льдом ${formatRuNum(waterTemp)}°C, у дна до +${formatRuNum(bottomTemp)}°C; рабочий кислородный слой выше ${formatRuNum(thermoclineDepth)} м.`;
     } else {
-      thermoclineNote = 'Подлёдный мелководный режим: избегайте глухих заиленных карманов без притока.';
+      bottomTemp = round1(clamp(waterTemp + 1.1, waterTemp, 3.6));
+      thermoclineNote =
+        'Подлёдный мелководный режим: избегайте глухих заиленных карманов без притока.';
     }
   } else if (isFlowingRiver) {
     thermoclineStatus = 'mixing';
-    thermoclineNote = 'Проточное перемешивание на течении выравнивает кислород — термоклин не выражен, рыба держится струи и обраток.';
-  } else if (maxDepth >= 5.2 && waterTemp >= 16.5 && month >= 5 && month <= 9) {
+    bottomTemp = round1(Math.max(4.0, waterTemp - 0.5));
+    thermoclineNote =
+      'Проточное перемешивание на течении выравнивает кислород — термоклин не выражен, рыба держится струи и обраток.';
+  } else if (maxDepth >= 4.5 && waterTemp >= 14.0 && activeMonth >= 5 && activeMonth <= 9) {
     thermoclineStatus = 'stratified';
     const windMixingBonus = clamp(windMs * 0.32, 0.2, 2.1);
-    const rawThermo = clamp(3.1 + windMixingBonus - (waterTemp - 17) * 0.14, 2.8, maxDepth - 1.0);
+    const clarityShift =
+      waterBody.water_clarity === 'clear' ? 0.5 : waterBody.water_clarity === 'murky' ? -0.45 : 0;
+    const quarryShift = waterBody.type === 'quarry' ? -0.45 : 0;
+    const rawThermo = clamp(
+      3.1 + windMixingBonus + clarityShift + morphometricShelterShift + quarryShift - (waterTemp - 17) * 0.14,
+      Math.min(2.6, maxDepth * 0.36),
+      maxDepth - 0.9
+    );
     thermoclineDepth = round1(rawThermo);
-    thermoclineNote = `Летний термоклин на ~${thermoclineDepth.toFixed(1).replace('.', ',')} м: ниже этого горизонта кислорода мало, хищник жмётся к кромке свала над термоклином.`;
+    const bandHalf = clamp(0.65 + windMs * 0.08, 0.6, 1.3);
+    thermoclineTop = round1(Math.max(0.9, thermoclineDepth - bandHalf));
+    thermoclineBottom = round1(Math.min(maxDepth - 0.3, thermoclineDepth + bandHalf));
+    // Deep lakes/quarries retain cold hypolimnion near 5.5-9°C; shallower basins stay warmer
+    const rawHypo = clamp(15.5 - maxDepth * 0.72 + (waterTemp - 18) * 0.18, 5.2, waterTemp - 2.8);
+    bottomTemp = round1(Math.max(4.2, rawHypo));
+    thermoclineNote = `Летний термоклин на ${formatRuNum(thermoclineTop)}–${formatRuNum(thermoclineBottom)} м (ядро ~${formatRuNum(thermoclineDepth)} м): ниже кислорода мало, хищник жмётся к кромке свала над термоклином.`;
   } else if (maxDepth >= 4.5) {
     thermoclineStatus = 'mixing';
-    thermoclineNote = 'Осенне-весеннее перемешивание воды: термоклина нет, крупная рыба смещается на глубинные бровки.';
+    bottomTemp = round1(Math.max(4.0, waterTemp - 0.8));
+    thermoclineNote =
+      'Осенне-весеннее перемешивание воды: термоклина нет, крупная рыба смещается на глубинные бровки.';
+  } else {
+    bottomTemp = round1(Math.max(3.8, waterTemp - 0.6));
   }
 
   // Target depth horizon for species + water body + thermocline cap
@@ -181,7 +297,6 @@ export function analyzeBathymetryIntelligence(params: {
   let targetMax = clamp(baseRange[1], targetMin + 0.5, maxDepth);
 
   if (thermoclineStatus === 'stratified' && thermoclineDepth !== null) {
-    // Active fish stay at or slightly above thermocline except pure bottom sleepers
     const cappedMax = Math.max(targetMin + 0.6, thermoclineDepth + 0.4);
     targetMax = round1(Math.min(targetMax, cappedMax));
     if (species?.category === 'predator') {
@@ -190,14 +305,227 @@ export function analyzeBathymetryIntelligence(params: {
   } else if (regime === 'ice' && waterBody.type !== 'river') {
     targetMin = round1(clamp(Math.max(targetMin, avgDepth * 0.8), 1.0, maxDepth));
     targetMax = round1(clamp(Math.max(targetMin + 0.8, maxDepth * 0.9), targetMin + 0.4, maxDepth));
-  } else if (waterTemp < 9 && month >= 10) {
-    // Autumn cooling: fish drop deeper onto drop-offs
+  } else if (waterTemp < 9 && activeMonth >= 10) {
     targetMin = round1(clamp(Math.max(targetMin, avgDepth * 0.85), 1.2, maxDepth));
     targetMax = round1(clamp(Math.max(targetMin + 1.0, maxDepth * 0.92), targetMin + 0.5, maxDepth));
   }
 
   const targetDepthBand: [number, number] = [round1(targetMin), round1(Math.max(targetMin + 0.3, targetMax))];
-  const targetHorizonLabel = `${targetDepthBand[0].toFixed(1).replace('.', ',')}–${targetDepthBand[1].toFixed(1).replace('.', ',')} м`;
+  const targetHorizonLabel = `${formatRuNum(targetDepthBand[0])}–${formatRuNum(targetDepthBand[1])} м`;
+
+  // Build discretized vertical water-column profile (0m -> maxDepth)
+  const sampleStep = maxDepth <= 6.5 ? 0.5 : maxDepth <= 15 ? 1.0 : 1.5;
+  const rawDepthGrid: number[] = [];
+  for (let z = 0; z < maxDepth - 0.15; z += sampleStep) {
+    rawDepthGrid.push(round1(z));
+  }
+  rawDepthGrid.push(round1(maxDepth));
+  if (thermoclineDepth !== null && !rawDepthGrid.some((d) => Math.abs(d - thermoclineDepth!) < 0.25)) {
+    rawDepthGrid.push(round1(thermoclineDepth));
+  }
+  const depthGrid = Array.from(new Set(rawDepthGrid)).sort((a, b) => a - b);
+
+  const halfTransitionWidth =
+    thermoclineTop !== null && thermoclineBottom !== null
+      ? Math.max(0.35, (thermoclineBottom - thermoclineTop) / 2)
+      : 0.7;
+
+  const evalTempAtDepth = (z: number): number => {
+    if (thermoclineStatus === 'stratified' && thermoclineDepth !== null) {
+      const k = Math.max(0.35, halfTransitionWidth * 0.52);
+      const frac = 1 / (1 + Math.exp((z - thermoclineDepth) / k));
+      return round1(bottomTemp + (waterTemp - bottomTemp) * frac);
+    }
+    if (thermoclineStatus === 'winter_inverse' && thermoclineDepth !== null) {
+      const k = Math.max(0.45, halfTransitionWidth * 0.65);
+      const frac = 1 / (1 + Math.exp(-(z - thermoclineDepth) / k));
+      return round1(waterTemp + (bottomTemp - waterTemp) * frac);
+    }
+    const ratio = clamp(z / Math.max(0.5, maxDepth), 0, 1);
+    return round1(waterTemp + (bottomTemp - waterTemp) * Math.pow(ratio, 0.85));
+  };
+
+  const layerTemps = depthGrid.map((z) => evalTempAtDepth(z));
+
+  const layers: ThermoclineLayerPoint[] = depthGrid.map((z, idx) => {
+    const t = layerTemps[idx];
+    const prevZ = idx > 0 ? depthGrid[idx - 1] : z;
+    const nextZ = idx < depthGrid.length - 1 ? depthGrid[idx + 1] : z;
+    const prevT = idx > 0 ? layerTemps[idx - 1] : t;
+    const nextT = idx < depthGrid.length - 1 ? layerTemps[idx + 1] : t;
+    const dz = Math.max(0.25, nextZ - prevZ);
+    const gradientCPerM = round1(Math.abs(nextT - prevT) / dz);
+
+    let zone: ThermoclineLayerPoint['zone'] = 'mixed';
+    let zoneLabel = 'Перемешанный слой';
+    if (thermoclineTop !== null && thermoclineBottom !== null) {
+      if (z < thermoclineTop) {
+        zone = 'epilimnion';
+        zoneLabel = thermoclineStatus === 'winter_inverse' ? 'Подлёдный верхний слой' : 'Эпилимнион (над термоклином)';
+      } else if (z <= thermoclineBottom) {
+        zone = 'thermocline';
+        zoneLabel =
+          thermoclineStatus === 'winter_inverse'
+            ? 'Переходный слой (инверсия)'
+            : 'Термоклин (скачок T°)';
+      } else {
+        zone = 'hypolimnion';
+        zoneLabel =
+          thermoclineStatus === 'winter_inverse'
+            ? 'Тёплый придонный слой'
+            : 'Гиполимнион (под термоклином)';
+      }
+    }
+
+    const nearTolerance = sampleStep * 0.55;
+    const measuredNear = depths.filter((d) => Math.abs(d - z) <= nearTolerance).length;
+    const oxygenMgL = computeOxygenMgL({
+      tempC: t,
+      depthM: z,
+      maxDepth,
+      status: thermoclineStatus,
+      thermoclineBottomM: thermoclineBottom,
+      vegetationIndex: waterBody.vegetation_index,
+      waterBodyType: waterBody.type,
+    });
+
+    return {
+      depth_m: z,
+      depth_label: `${formatRuNum(z)} м`,
+      temp_c: t,
+      oxygen_mg_l: oxygenMgL,
+      gradient_c_per_m: gradientCPerM,
+      zone,
+      zone_label: zoneLabel,
+      is_target_horizon: z >= targetDepthBand[0] - 0.25 && z <= targetDepthBand[1] + 0.25,
+      measured_points_near: measuredNear,
+    };
+  });
+
+  const peakGradientCPerM = round1(
+    layers.reduce((maxG, l) => (l.gradient_c_per_m > maxG ? l.gradient_c_per_m : maxG), 0)
+  );
+
+  let strength: ThermoclineProfile['strength'] = 'none';
+  if (thermoclineStatus === 'stratified' || (thermoclineStatus === 'winter_inverse' && thermoclineDepth !== null)) {
+    strength =
+      peakGradientCPerM >= 2.0 ? 'strong' : peakGradientCPerM >= 0.85 ? 'moderate' : 'weak';
+  }
+
+  let pointsAboveCount = depths.length;
+  let pointsInBandCount = 0;
+  let pointsBelowCount = 0;
+  if (thermoclineTop !== null && thermoclineBottom !== null) {
+    pointsAboveCount = depths.filter((d) => d < thermoclineTop!).length;
+    pointsInBandCount = depths.filter((d) => d >= thermoclineTop! && d <= thermoclineBottom!).length;
+    pointsBelowCount = depths.filter((d) => d > thermoclineBottom!).length;
+  }
+
+  const avgO2 = (arr: ThermoclineLayerPoint[]): number => {
+    if (arr.length === 0) return layers[0]?.oxygen_mg_l ?? 9.5;
+    return round1(arr.reduce((sum, l) => sum + l.oxygen_mg_l, 0) / arr.length);
+  };
+
+  const tempRangeStr = (arr: ThermoclineLayerPoint[]): string => {
+    if (arr.length === 0) return `${formatRuNum(waterTemp)}°C`;
+    const minT = Math.min(...arr.map((a) => a.temp_c));
+    const maxT = Math.max(...arr.map((a) => a.temp_c));
+    return Math.abs(maxT - minT) < 0.2
+      ? `${formatRuNum(minT)}°C`
+      : `${formatRuNum(minT)}–${formatRuNum(maxT)}°C`;
+  };
+
+  const zones: ThermoclineZoneSummary[] =
+    thermoclineTop !== null && thermoclineBottom !== null
+      ? [
+          {
+            id: 'above',
+            label: thermoclineStatus === 'winter_inverse' ? 'Верхний слой подо льдом' : 'Над термоклином (Эпилимнион)',
+            depth_range_label: `0–${formatRuNum(thermoclineTop)} м`,
+            temp_range_label: tempRangeStr(layers.filter((l) => l.zone === 'epilimnion')),
+            avg_oxygen_mg_l: avgO2(layers.filter((l) => l.zone === 'epilimnion')),
+            bathymetry_points_count: pointsAboveCount,
+            fishing_verdict:
+              thermoclineStatus === 'winter_inverse'
+                ? 'Максимум кислорода: активный поиск плотвы, окуня и щуки на поливах'
+                : 'Высокий кислород: кормовая рыба и утренние/вечерние выходы хищника',
+          },
+          {
+            id: 'thermocline',
+            label: thermoclineStatus === 'winter_inverse' ? 'Переходный слой (инверсия)' : 'Зона термоклина',
+            depth_range_label: `${formatRuNum(thermoclineTop)}–${formatRuNum(thermoclineBottom)} м`,
+            temp_range_label: tempRangeStr(layers.filter((l) => l.zone === 'thermocline')),
+            avg_oxygen_mg_l: avgO2(layers.filter((l) => l.zone === 'thermocline')),
+            bathymetry_points_count: pointsInBandCount,
+            fishing_verdict:
+              thermoclineStatus === 'winter_inverse'
+                ? 'Умеренный перепад к +3…+4°C: граница стоянки белой рыбы на бровках'
+                : 'Ключевой свал: пересечение термоклина с бровкой держит трофейного судака и щуку',
+          },
+          {
+            id: 'below',
+            label: thermoclineStatus === 'winter_inverse' ? 'Тёплая придонная яма' : 'Под термоклином (Гиполимнион)',
+            depth_range_label: `${formatRuNum(thermoclineBottom)}–${formatRuNum(maxDepth)} м`,
+            temp_range_label: tempRangeStr(layers.filter((l) => l.zone === 'hypolimnion')),
+            avg_oxygen_mg_l: avgO2(layers.filter((l) => l.zone === 'hypolimnion')),
+            bathymetry_points_count: pointsBelowCount,
+            fishing_verdict:
+              thermoclineStatus === 'winter_inverse'
+                ? 'Самая стабильная тёплая вода (+3…+4°C), зимовка крупного леща и судака'
+                : 'Дефицит кислорода: рыба уходит вверх или держится только вблизи ключей и притоков',
+          },
+        ]
+      : [
+          {
+            id: 'above',
+            label: 'Верхний прогретый горизонт',
+            depth_range_label: `0–${formatRuNum(Math.min(2.2, maxDepth))} м`,
+            temp_range_label: tempRangeStr(layers.filter((l) => l.depth_m <= 2.2)),
+            avg_oxygen_mg_l: avgO2(layers.filter((l) => l.depth_m <= 2.2)),
+            bathymetry_points_count: depths.filter((d) => d <= 2.2).length,
+            fishing_verdict: 'Однородная вода: прибрежные свалы, трава и обратки на течении',
+          },
+          {
+            id: 'thermocline',
+            label: 'Рабочий свал (термоклина нет)',
+            depth_range_label: `${formatRuNum(Math.min(2.2, maxDepth))}–${formatRuNum(Math.min(5.0, maxDepth))} м`,
+            temp_range_label: tempRangeStr(layers.filter((l) => l.depth_m > 2.2 && l.depth_m <= 5.0)),
+            avg_oxygen_mg_l: avgO2(layers.filter((l) => l.depth_m > 2.2 && l.depth_m <= 5.0)),
+            bathymetry_points_count: depths.filter((d) => d > 2.2 && d <= 5.0).length,
+            fishing_verdict: 'Полный кислородный комфорт по всей глубине — ловите по рельефу и твёрдому дну',
+          },
+          {
+            id: 'below',
+            label: 'Глубинное русло / яма',
+            depth_range_label: `${formatRuNum(Math.min(5.0, maxDepth))}–${formatRuNum(maxDepth)} м`,
+            temp_range_label: tempRangeStr(layers.filter((l) => l.depth_m > 5.0)),
+            avg_oxygen_mg_l: avgO2(layers.filter((l) => l.depth_m > 5.0)),
+            bathymetry_points_count: depths.filter((d) => d > 5.0).length,
+            fishing_verdict:
+              maxDepth > 5.0
+                ? 'Свободный доступ кислорода на глубину — проверяйте дно тяжёлым джигом или фидером'
+                : 'Максимальная глубина водоёма меньше порога плотного расслоения',
+          },
+        ];
+
+  const thermoclineProfile: ThermoclineProfile = {
+    surface_temp_c: waterTemp,
+    bottom_temp_c: bottomTemp,
+    status: thermoclineStatus,
+    strength,
+    thermocline_depth_m: thermoclineDepth,
+    thermocline_top_m: thermoclineTop,
+    thermocline_bottom_m: thermoclineBottom,
+    peak_gradient_c_per_m: peakGradientCPerM,
+    max_depth_m: maxDepth,
+    bathymetry_points_used: depths.length,
+    points_above_count: pointsAboveCount,
+    points_in_band_count: pointsInBandCount,
+    points_below_count: pointsBelowCount,
+    clarity_label: clarityLabelRu(waterBody.water_clarity),
+    layers,
+    zones,
+  };
 
   // Lure calibration for target depth & flow
   const midTarget = (targetDepthBand[0] + targetDepthBand[1]) / 2;
@@ -229,7 +557,7 @@ export function analyzeBathymetryIntelligence(params: {
   const receivingBank = getWindwardShoreDescription(windDeg);
   const windwardReliefHint =
     windMs >= 2.5
-      ? `При ветре ${windMs.toFixed(1).replace('.', ',')} м/с нагонная волна несёт прогретый планктон и малька на ${receivingBank} — ищите первую бровку именно там.`
+      ? `При ветре ${formatRuNum(windMs)} м/с нагонная волна несёт прогретый планктон и малька на ${receivingBank} — ищите первую бровку именно там.`
       : 'Слабый ветер: ставьте ставку на теневые свалы, впадения ручьёв и резкие перепады рельефа.';
 
   const topHighlights: string[] = [];
@@ -237,13 +565,13 @@ export function analyzeBathymetryIntelligence(params: {
     topHighlights.push(
       ...prospectiveZones.slice(0, 3).map((z) =>
         z.kind === 'dropoff' && z.gradient_m_per_10m
-          ? `${z.label} (уклон ${z.gradient_m_per_10m.toFixed(2).replace('.', ',')} м/10м)`
+          ? `${z.label} (уклон ${formatRuNum(z.gradient_m_per_10m, 2)} м/10м)`
           : z.label
       )
     );
   } else {
     topHighlights.push(
-      `Расчётная русловая бровка ~${targetDepthBand[0].toFixed(1).replace('.', ',')}–${targetDepthBand[1].toFixed(1).replace('.', ',')} м`,
+      `Расчётная русловая бровка ~${formatRuNum(targetDepthBand[0])}–${formatRuNum(targetDepthBand[1])} м`,
       `Прибойный участок (${receivingBank})`
     );
   }
@@ -258,6 +586,7 @@ export function analyzeBathymetryIntelligence(params: {
     thermocline_depth_m: thermoclineDepth,
     thermocline_status: thermoclineStatus,
     thermocline_note: thermoclineNote,
+    thermocline_profile: thermoclineProfile,
     target_depth_band_m: targetDepthBand,
     target_horizon_label: targetHorizonLabel,
     depth_bands: depthBands,

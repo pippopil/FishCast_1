@@ -520,6 +520,50 @@ export interface BathymetryZoneBand {
   role_note: string;
 }
 
+export type ThermoclineStatus = 'stratified' | 'mixing' | 'winter_inverse' | 'shallow_uniform';
+export type ThermoclineStrength = 'strong' | 'moderate' | 'weak' | 'none';
+
+export interface ThermoclineLayerPoint {
+  depth_m: number;
+  depth_label: string;
+  temp_c: number;
+  oxygen_mg_l: number;
+  gradient_c_per_m: number;
+  zone: 'epilimnion' | 'thermocline' | 'hypolimnion' | 'mixed';
+  zone_label: string;
+  is_target_horizon: boolean;
+  measured_points_near: number;
+}
+
+export interface ThermoclineZoneSummary {
+  id: 'above' | 'thermocline' | 'below';
+  label: string;
+  depth_range_label: string;
+  temp_range_label: string;
+  avg_oxygen_mg_l: number;
+  bathymetry_points_count: number;
+  fishing_verdict: string;
+}
+
+export interface ThermoclineProfile {
+  surface_temp_c: number;
+  bottom_temp_c: number;
+  status: ThermoclineStatus;
+  strength: ThermoclineStrength;
+  thermocline_depth_m: number | null;
+  thermocline_top_m: number | null;
+  thermocline_bottom_m: number | null;
+  peak_gradient_c_per_m: number;
+  max_depth_m: number;
+  bathymetry_points_used: number;
+  points_above_count: number;
+  points_in_band_count: number;
+  points_below_count: number;
+  clarity_label: string;
+  layers: ThermoclineLayerPoint[];
+  zones: ThermoclineZoneSummary[];
+}
+
 export interface BathymetryIntelligence {
   water_body_id: string;
   point_count: number;
@@ -528,8 +572,9 @@ export interface BathymetryIntelligence {
   avg_depth_m: number;
   steepest_gradient_m_per_10m: number;
   thermocline_depth_m: number | null;
-  thermocline_status: 'stratified' | 'mixing' | 'winter_inverse' | 'shallow_uniform';
+  thermocline_status: ThermoclineStatus;
   thermocline_note: string;
+  thermocline_profile: ThermoclineProfile;
   target_depth_band_m: [number, number];
   target_horizon_label: string;
   depth_bands: BathymetryZoneBand[];

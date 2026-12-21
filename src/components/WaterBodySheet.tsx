@@ -46,6 +46,14 @@ import {
   analyzeBathymetryIntelligence,
   buildLocalAiTacticalBrief,
 } from '../lib/bathymetryAi';
+import { ThermoclinePanel } from './ThermoclinePanel';
+import { BathymetrySlicePanel } from './BathymetrySlicePanel';
+import { HypsographyCard } from './HypsographyCard';
+import {
+  IceSafetyCalculatorCard,
+  type AppliedIceDecadePayload,
+} from './IceSafetyCalculatorCard';
+import { SeasonalIceTimelineCard } from './SeasonalIceTimelineCard';
 import {
   buildBathymetryProfile,
   buildOptimalDepartureSummary,
@@ -349,6 +357,8 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
   const [selectedDay, setSelectedDay] = useState<string>('24h');
   const [selectedSlotKey, setSelectedSlotKey] = useState<string | null>(null);
   const [profileLineMode, setProfileLineMode] = useState<BathymetryProfileLineMode>('transect');
+  const [waterTempOverrideC, setWaterTempOverrideC] = useState<number | null>(null);
+  const [appliedIceDecade, setAppliedIceDecade] = useState<AppliedIceDecadePayload | null>(null);
   const [depthVal, setDepthVal] = useState('4.5');
   const [depthSource, setDepthSource] = useState<'manual' | 'sonar'>('manual');
   const [depthError, setDepthError] = useState<string | null>(null);
@@ -390,6 +400,8 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
   );
 
   const currentMonth = useMemo(() => new Date().getMonth() + 1, []);
+  const liveWaterTempC = forecast?.estimated_water_temp_c ?? weather?.water_temp_c ?? (forecast?.regime === 'ice' ? 1.5 : 14.5);
+
   const bathymetryIntel = useMemo(
     () =>
       analyzeBathymetryIntelligence({
@@ -400,8 +412,20 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
         species: selectedSpeciesObj ?? null,
         month: currentMonth,
         regime: forecast?.regime,
+        waterTempOverrideC,
+        estimatedWaterTempC: forecast?.estimated_water_temp_c ?? null,
       }),
-    [waterBody, depthPoints, prospectiveZones, weather, selectedSpeciesObj, currentMonth, forecast?.regime]
+    [
+      waterBody,
+      depthPoints,
+      prospectiveZones,
+      weather,
+      selectedSpeciesObj,
+      currentMonth,
+      forecast?.regime,
+      forecast?.estimated_water_temp_c,
+      waterTempOverrideC,
+    ]
   );
 
   const localAiBrief = useMemo(
@@ -421,6 +445,11 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
   const [geminiBrief, setGeminiBrief] = useState<AiTacticalBrief | null>(null);
   const [geminiBusy, setGeminiBusy] = useState(false);
   const [geminiNote, setGeminiNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWaterTempOverrideC(null);
+    setAppliedIceDecade(null);
+  }, [waterBody.id]);
 
   useEffect(() => {
     setGeminiBrief(null);
@@ -908,17 +937,35 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
                         Восход {forecast.sunrise} · Закат {forecast.sunset}
                       </span>
                     )}
-                    <span className="font-semibold text-slate-700 dark:text-slate-300">
-                      {forecast?.regime === 'ice'
-                        ? forecast.ice_phase === 'first_ice'
-                          ? 'Первый лёд'
-                          : forecast.ice_phase === 'last_ice'
-                            ? 'Последний лёд'
-                            : 'Глухозимье (лёд)'
-                        : 'Открытая вода'}
-                      {typeof weather.air_temp_delta_48h_c === 'number' && Math.abs(weather.air_temp_delta_48h_c) >= 4
-                        ? ` · ΔT48ч ${weather.air_temp_delta_48h_c > 0 ? '+' : ''}${weather.air_temp_delta_48h_c}°`
-                        : ''}
+                    <span className="inline-flex flex-wrap items-center gap-2 font-semibold text-slate-700 dark:text-slate-300">
+                      <span>
+                        {forecast?.regime === 'ice'
+                          ? forecast.ice_phase === 'first_ice'
+                            ? 'Первый лёд'
+                            : forecast.ice_phase === 'last_ice'
+                              ? 'Последний лёд'
+                              : 'Глухозимье (лёд)'
+                          : 'Открытая вода'}
+                        {typeof weather.air_temp_delta_48h_c === 'number' && Math.abs(weather.air_temp_delta_48h_c) >= 4
+                          ? ` · ΔT48ч ${weather.air_temp_delta_48h_c > 0 ? '+' : ''}${weather.air_temp_delta_48h_c}°`
+                          : ''}
+                      </span>
+                      {(forecast?.regime === 'ice' || weather.air_temp_c <= 3) && (
+                        <button
+                          type="button"
+                          data-testid="jump-to-ice-calc-btn"
+                          onClick={() => {
+                            setSubTab('depth');
+                            window.setTimeout(() => {
+                              const el = document.querySelector('[data-testid="ice-safety-card"]');
+                              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }, 120);
+                          }}
+                          className="text-[11px] font-bold text-sky-700 underline-offset-2 hover:underline dark:text-sky-400"
+                        >
+                          Расчёт льда →
+                        </button>
+                      )}
                     </span>
                   </div>
                 )}
@@ -2016,11 +2063,26 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 dark:border-slate-700 dark:bg-slate-900">
-                  <div className="text-[10px] text-slate-500">Термоклин</div>
+                  <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500">
+                    <span>Термоклин</span>
+                    <button
+                      type="button"
+                      data-testid="open-thermocline-chart-btn"
+                      onClick={() => setSubTab('depth')}
+                      className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                    >
+                      График →
+                    </button>
+                  </div>
                   <div className="mt-0.5 font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
                     {bathymetryIntel.thermocline_depth_m !== null
                       ? `~${bathymetryIntel.thermocline_depth_m.toFixed(1).replace('.', ',')} м`
                       : 'равномерный'}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+                    {bathymetryIntel.thermocline_profile.surface_temp_c.toFixed(1)}° →{' '}
+                    {bathymetryIntel.thermocline_profile.bottom_temp_c.toFixed(1)}° · ΔT{' '}
+                    {bathymetryIntel.thermocline_profile.peak_gradient_c_per_m.toFixed(1)}°/м
                   </div>
                 </div>
               </div>
@@ -2110,6 +2172,62 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
                 Не для навигации. Данные приблизительные.
               </p>
             </div>
+
+            {/* Calculated Thermocline Profile & Bathymetry-WaterTemp Visualization */}
+            <ThermoclinePanel
+              waterBody={waterBody}
+              depthPoints={depthPoints}
+              prospectiveZones={prospectiveZones}
+              weather={weather}
+              species={selectedSpeciesObj ?? null}
+              liveMonth={currentMonth}
+              intel={bathymetryIntel}
+              liveWaterTempC={liveWaterTempC}
+              waterTempOverrideC={waterTempOverrideC}
+              onChangeWaterTempOverride={setWaterTempOverrideC}
+            />
+
+            {/* Interactive 3D Seabed Cross-Section along Cast Line A -> B */}
+            <BathymetrySlicePanel
+              waterBody={waterBody}
+              depthPoints={depthPoints}
+              intel={bathymetryIntel}
+            />
+
+            {/* Hypsographic Curve & Area Distribution by Depth Bands */}
+            <HypsographyCard
+              waterBody={waterBody}
+              depthPoints={depthPoints}
+              intel={bathymetryIntel}
+            />
+
+            {/* Interactive Ice Thickness & Safety Calculator */}
+            <IceSafetyCalculatorCard
+              waterBody={waterBody}
+              weather={weather}
+              forecast={forecast}
+              externalApply={appliedIceDecade}
+            />
+
+            {/* Interactive Seasonal Freeze-Up & Melt Animation by Decades */}
+            <SeasonalIceTimelineCard
+              waterBody={waterBody}
+              weather={weather}
+              onApplyDecadeToCalculator={(decade) => {
+                setAppliedIceDecade({
+                  nonce: Date.now(),
+                  initialIceCm: decade.rawIceCm,
+                  snowDepthCm: decade.snowCm,
+                  iceStructure: decade.iceStructure,
+                  airTempC: decade.airTempC,
+                  label: decade.shortLabel,
+                });
+                window.setTimeout(() => {
+                  const el = document.querySelector('[data-testid="ice-safety-card"]');
+                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 80);
+              }}
+            />
 
             {/* Bathymetry Depth Bands & Thermocline Intelligence */}
             <div
@@ -2219,6 +2337,33 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
                         tickLine={false}
                       />
                       <ReferenceLine y={0} stroke="#0D9488" strokeDasharray="4 2" />
+                      {bathymetryIntel.thermocline_profile.thermocline_top_m !== null &&
+                        bathymetryIntel.thermocline_profile.thermocline_bottom_m !== null && (
+                          <ReferenceArea
+                            y1={-bathymetryIntel.thermocline_profile.thermocline_bottom_m}
+                            y2={-bathymetryIntel.thermocline_profile.thermocline_top_m}
+                            fill="#F59E0B"
+                            fillOpacity={0.18}
+                            ifOverflow="hidden"
+                          />
+                        )}
+                      {bathymetryIntel.thermocline_profile.thermocline_depth_m !== null && (
+                        <ReferenceLine
+                          y={-bathymetryIntel.thermocline_profile.thermocline_depth_m}
+                          stroke="#D97706"
+                          strokeWidth={1.6}
+                          strokeDasharray="4 3"
+                          label={{
+                            value: `Термоклин ${bathymetryIntel.thermocline_profile.thermocline_depth_m
+                              .toFixed(1)
+                              .replace('.', ',')} м`,
+                            position: 'insideTopLeft',
+                            fill: '#B45309',
+                            fontSize: 9,
+                            fontWeight: 700,
+                          }}
+                        />
+                      )}
                       <Tooltip
                         content={({ active, payload }) => {
                           if (!active || !payload || payload.length === 0) return null;
