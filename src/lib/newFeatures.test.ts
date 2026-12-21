@@ -45,6 +45,14 @@ import {
   buildSeasonalIceTimeline,
   getHydroDecadeIndexFromDate,
 } from './seasonalIce';
+import {
+  buildGroundbaitCopyText,
+  calculateGroundbaitRecipe,
+  deriveDefaultGroundbaitInputs,
+  mapFishIdToGroundbaitTarget,
+  type GroundbaitFlow,
+  type GroundbaitTargetId,
+} from './groundbaitCalc';
 import type {
   BathymetryPoint,
   BiteForecastResponse,
@@ -944,6 +952,122 @@ test('seasonalIce builds 36 hydrological decades, reflects latitude/flow/snow re
   assert.ok(lowSnowTl.peakIceIndex !== null && lowSnowTl.peakIceIndex > lowSnowTl.freezeUpIndex!);
   assert.ok(lowSnowTl.iceFreeIndex !== null && lowSnowTl.iceFreeIndex > lowSnowTl.peakIceIndex!);
 });
+
+test('groundbaitCalc normalizes fractions to 100%, responds to water temp/flow, and scales linearly', () => {
+  const targets: GroundbaitTargetId[] = ['bream', 'roach', 'carp', 'crucian', 'bleak', 'predator_note'];
+  const flows: GroundbaitFlow[] = ['calm', 'mild', 'strong'];
+  const temps = [2, 8, 16, 24];
+
+  for (const targetId of targets) {
+    for (const waterFlow of flows) {
+      for (const waterTempC of temps) {
+        const defaults = deriveDefaultGroundbaitInputs({
+          waterBody: waterFlow === 'strong' ? baseRiverBody : baseWaterBody,
+          waterTempC,
+          month: waterTempC <= 4 ? 1 : waterTempC <= 10 ? 4 : waterTempC <= 19 ? 9 : 7,
+        });
+        const recipe = calculateGroundbaitRecipe({
+          ...defaults,
+          targetId,
+          waterFlow,
+          waterTempC,
+          dryMixKg: 1.5,
+        });
+        const sumPct = recipe.fractions.reduce((acc, f) => acc + f.sharePct, 0);
+        assert.equal(sumPct, 100, `Fractions sum for ${targetId}/${waterFlow}/${waterTempC}C must be 100%`);
+        assert.ok(recipe.aromas.length >= 3, 'Should provide at least 3 aroma recommendations');
+        assert.ok(recipe.mixingSteps.length >= 4, 'Should provide bankside mixing steps');
+      }
+    }
+  }
+
+  // Cold water vs warm water contrast for bream
+  const coldBream = calculateGroundbaitRecipe({
+    targetId: 'bream',
+    season: 'winter',
+    waterTempC: 4,
+    dryMixKg: 1,
+    waterFlow: 'calm',
+    depthM: 5,
+    clarity: 'clear',
+    sessionHours: 4,
+    method: 'feeder',
+  });
+  const warmBream = calculateGroundbaitRecipe({
+    targetId: 'bream',
+    season: 'summer',
+    waterTempC: 22,
+    dryMixKg: 1,
+    waterFlow: 'calm',
+    depthM: 5,
+    clarity: 'moderate',
+    sessionHours: 4,
+    method: 'feeder',
+  });
+
+  const frac = (r: typeof coldBream, id: string) => r.fractions.find((f) => f.id === id)?.sharePct ?? 0;
+  assert.ok(frac(coldBream, 'coarse') < frac(warmBream, 'coarse'), 'Cold water must reduce coarse fraction');
+  assert.ok(coldBream.aromaTotalMl < warmBream.aromaTotalMl, 'Cold water must reduce aroma dosage');
+  assert.ok(
+    frac(coldBream, 'animal') + frac(coldBream, 'soil') > frac(warmBream, 'animal') + frac(warmBream, 'soil'),
+    'Cold water must increase animal/soil share'
+  );
+
+  // River strong flow contrast vs calm lake
+  const strongFlowBream = calculateGroundbaitRecipe({
+    targetId: 'bream',
+    season: 'summer',
+    waterTempC: 20,
+    dryMixKg: 1,
+    waterFlow: 'strong',
+    depthM: 5,
+    clarity: 'moderate',
+    sessionHours: 4,
+    method: 'feeder',
+  });
+  assert.ok(
+    frac(strongFlowBream, 'soil') > frac(warmBream, 'soil'),
+    'Strong flow must add soil/clay ballast'
+  );
+  assert.ok(strongFlowBream.waterMl >= warmBream.waterMl, 'Strong flow should bind with at least as much water');
+
+  // Dry mix weight scaling 1 -> 3 kg
+  const carp1Inputs = {
+    targetId: 'carp' as const,
+    season: 'summer' as const,
+    waterTempC: 22,
+    dryMixKg: 1,
+    waterFlow: 'calm' as const,
+    depthM: 3,
+    clarity: 'moderate' as const,
+    sessionHours: 5,
+    method: 'flat_method' as const,
+  };
+  const carp3Inputs = {
+    ...carp1Inputs,
+    dryMixKg: 3,
+  };
+  const carp1kg = calculateGroundbaitRecipe(carp1Inputs);
+  const carp3kg = calculateGroundbaitRecipe(carp3Inputs);
+  assert.ok(carp3kg.waterMl > carp1kg.waterMl * 2.7);
+  assert.ok(carp3kg.animalG >= carp1kg.animalG * 2.7);
+  assert.ok(carp3kg.aromaTotalMl > carp1kg.aromaTotalMl * 2.5);
+
+  // Species ID mapping
+  assert.equal(mapFishIdToGroundbaitTarget('bream'), 'bream');
+  assert.equal(mapFishIdToGroundbaitTarget('лещ'), 'bream');
+  assert.equal(mapFishIdToGroundbaitTarget('sazan'), 'carp');
+  assert.equal(mapFishIdToGroundbaitTarget('pike'), 'predator_note');
+  assert.equal(mapFishIdToGroundbaitTarget('плотва'), 'roach');
+
+  // Formatted copy text
+  const copyText = buildGroundbaitCopyText(carp3Inputs, carp3kg, 'Истринское водохранилище');
+  assert.match(copyText, /Истринское водохранилище/);
+  assert.match(copyText, /22°C/);
+  assert.match(copyText, /3000 г|3 кг|3\.0 кг/);
+  assert.match(copyText, /Арома|Ароматиз/i);
+});
+
 
 
 

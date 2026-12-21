@@ -5,12 +5,14 @@ import {
   CheckCircle2,
   Database,
   Fish,
+  FlaskConical,
   MapPin,
   RefreshCw,
   Waves,
 } from 'lucide-react';
 import { CRAYFISH_SPOTS, type CrayfishSpot } from '../data/crayfishData';
 import { CrayfishReference } from './CrayfishReference';
+import { GroundbaitCalculatorCard } from './GroundbaitCalculatorCard';
 import { recommendLures, waterBodyTypeRu } from '../lib/fishLogic';
 import {
   MONTHS_RU_FULL,
@@ -33,7 +35,7 @@ interface SpeciesReferenceProps {
   onRefreshKnotsCache?: () => Promise<void>;
   onLocateCrayfishSpot?: (spot: CrayfishSpot) => void;
   onSelectWaterBody?: (wb: WaterBody) => void;
-  initialSection?: 'species' | 'crayfish' | 'knots';
+  initialSection?: 'species' | 'groundbait' | 'crayfish' | 'knots';
 }
 
 const KnotDiagramSvg: React.FC<{ type: KnotGuide['svg_type'] }> = ({ type }) => {
@@ -91,7 +93,9 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
   onSelectWaterBody,
   initialSection,
 }) => {
-  const [section, setSection] = useState<'species' | 'crayfish' | 'knots'>(initialSection ?? 'species');
+  const [section, setSection] = useState<'species' | 'groundbait' | 'crayfish' | 'knots'>(
+    initialSection ?? 'species'
+  );
   useEffect(() => {
     if (initialSection) setSection(initialSection);
   }, [initialSection]);
@@ -157,7 +161,7 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
           </p>
         </div>
 
-        <div className="grid w-full grid-cols-3 gap-1 rounded-xl bg-slate-200/70 p-1 dark:bg-slate-800 sm:flex sm:w-auto sm:items-center">
+        <div className="grid w-full grid-cols-2 gap-1 rounded-xl bg-slate-200/70 p-1 dark:bg-slate-800 sm:flex sm:w-auto sm:items-center">
           <button
             type="button"
             onClick={() => setSection('species')}
@@ -169,6 +173,19 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
           >
             <Fish className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span className="truncate">Рыба ({speciesList.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('groundbait')}
+            data-testid="tab-groundbait-calc"
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap sm:px-3.5 ${
+              section === 'groundbait'
+                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <FlaskConical className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="truncate">Прикормка</span>
           </button>
           <button
             type="button"
@@ -635,6 +652,35 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
               </article>
             ))}
           </div>
+        </div>
+      )}
+
+      {section === 'groundbait' && (
+        <div className="mt-6 max-w-4xl">
+          <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Выберите водоём для автоподстановки течения и прозрачности воды, либо настройте параметры вручную.
+            </p>
+            <select
+              aria-label="Водоём для расчёта прикормки"
+              value={contextWbId}
+              onChange={(e) => setContextWbId(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:w-64"
+            >
+              {waterBodies.map((wb) => (
+                <option key={wb.id} value={wb.id}>
+                  {wb.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <GroundbaitCalculatorCard
+            waterBody={contextWb ?? selectedWaterBody}
+            liveWaterTempC={null}
+            selectedFishId={activeSpecies?.id ?? null}
+            month={selectedMonth}
+            storageKey={`reference-guide:${(contextWb ?? selectedWaterBody)?.id ?? 'global'}`}
+          />
         </div>
       )}
 

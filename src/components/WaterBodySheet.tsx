@@ -54,6 +54,7 @@ import {
   type AppliedIceDecadePayload,
 } from './IceSafetyCalculatorCard';
 import { SeasonalIceTimelineCard } from './SeasonalIceTimelineCard';
+import { GroundbaitCalculatorCard } from './GroundbaitCalculatorCard';
 import {
   buildBathymetryProfile,
   buildOptimalDepartureSummary,
@@ -2138,6 +2139,14 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
                 ))}
               </div>
             </div>
+
+            {/* Interactive Groundbait, Fraction & Aroma Calculator */}
+            <GroundbaitCalculatorCard
+              waterBody={waterBody}
+              liveWaterTempC={liveWaterTempC}
+              selectedFishId={selectedFishId}
+              month={currentMonth}
+            />
           </>
         )}
 
