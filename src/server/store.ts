@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { setBoundedCacheEntry } from './security.ts';
 import bcrypt from 'bcryptjs';
 import {
   SEED_ACCESS_POINTS,
@@ -207,7 +208,7 @@ class FishCastStore {
     const now = Date.now();
     const entry = this.rateLimitBuckets.get(key);
     if (!entry || entry.resetAt <= now) {
-      this.rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      setBoundedCacheEntry(this.rateLimitBuckets, key, { count: 1, resetAt: now + windowMs }, 2000);
       return true;
     }
     if (entry.count >= maxRequests) {

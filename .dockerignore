@@ -1,0 +1,12 @@
+node_modules
+dist
+android
+.git
+.github
+.playwright-cli
+.aistudio
+data
+.env
+.env.*
+!.env.example
+*.log

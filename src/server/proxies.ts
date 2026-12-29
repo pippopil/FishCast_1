@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
+import { safeUpstreamFetch, setBoundedCacheEntry } from './security.ts';
 import {
   buildBiteForecastMetadata,
   buildSplitRouteMetrics,
@@ -145,7 +146,7 @@ export async function fetchWeatherViaProxy(lat: number, lng: number): Promise<We
       `&past_days=14&forecast_days=7&wind_speed_unit=ms&timezone=auto`;
 
     const [weatherRes, floodMetrics] = await Promise.all([
-      fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timeout)),
+      safeUpstreamFetch(url, { signal: controller.signal }).finally(() => clearTimeout(timeout)),
       fetchRiverDischarge(lat, lng),
     ]);
 
@@ -333,7 +334,7 @@ export async function fetchWeatherViaProxy(lat: number, lng: number): Promise<We
         };
         baseSnapshot.water_temp_c = estimateWaterTempC(baseSnapshot).waterTempC;
 
-        store.weatherCache.set(key, { data: baseSnapshot, expiresAt: Date.now() + 30 * 60 * 1000 });
+        setBoundedCacheEntry(store.weatherCache, key, { data: baseSnapshot, expiresAt: Date.now() + 30 * 60 * 1000 }, 400);
         return baseSnapshot;
       }
     }
@@ -367,7 +368,7 @@ export async function fetchWeatherViaProxy(lat: number, lng: number): Promise<We
     moon_illumination: moon.illumination,
     source: 'offline-fallback',
   };
-  store.weatherCache.set(key, { data: fallback, expiresAt: Date.now() + 10 * 60 * 1000 });
+  setBoundedCacheEntry(store.weatherCache, key, { data: fallback, expiresAt: Date.now() + 10 * 60 * 1000 }, 400);
   return fallback;
 }
 
@@ -429,7 +430,7 @@ export async function fetchBiteForecastViaProxy(params: {
             slots: external.slots,
             ...meta,
           };
-          store.forecastCache.set(cacheKey, { data: response, expiresAt: Date.now() + 65 * 60 * 1000 });
+          setBoundedCacheEntry(store.forecastCache, cacheKey, { data: response, expiresAt: Date.now() + 65 * 60 * 1000 }, 500);
           return response;
         }
       }
@@ -452,7 +453,7 @@ export async function fetchBiteForecastViaProxy(params: {
     slots,
     ...meta,
   };
-  store.forecastCache.set(cacheKey, { data: response, expiresAt: Date.now() + 65 * 60 * 1000 });
+  setBoundedCacheEntry(store.forecastCache, cacheKey, { data: response, expiresAt: Date.now() + 65 * 60 * 1000 }, 500);
   return response;
 }
 
@@ -771,7 +772,7 @@ export async function computeMultiRouteViaProxy(params: {
   }
 
   if (quotaOk) {
-    store.routeCache.set(cacheKey, { data: baseResult, expiresAt: Date.now() + 20 * 60 * 1000 });
+    setBoundedCacheEntry(store.routeCache, cacheKey, { data: baseResult, expiresAt: Date.now() + 20 * 60 * 1000 }, 300);
   }
   return baseResult;
 }
@@ -1672,7 +1673,7 @@ async function fetchPhotonFeatures(url: string, timeoutMs = 4000): Promise<Photo
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await safeUpstreamFetch(url, {
       headers: { 'User-Agent': 'FishCastAI/1.0' },
       signal: controller.signal,
     });
@@ -1694,7 +1695,7 @@ async function fetchNominatimLookup(osmIds: string[]): Promise<Map<string, Nomin
   try {
     // High-precision polygon_threshold=0.00006 (~6 m) so shorelines never slice across dry land!
     const url = `https://nominatim.openstreetmap.org/lookup?osm_ids=${osmIds.slice(0, 30).join(',')}&format=jsonv2&polygon_geojson=1&polygon_threshold=0.00006`;
-    const res = await fetch(url, {
+    const res = await safeUpstreamFetch(url, {
       headers: { 'User-Agent': 'FishCastAI/1.0' },
       signal: controller.signal,
     });
@@ -1722,7 +1723,7 @@ async function fetchNominatimSearch(queryText: string): Promise<NominatimLookupI
   const timer = setTimeout(() => controller.abort(), 4500);
   try {
     const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(queryText.trim())}&format=jsonv2&polygon_geojson=1&polygon_threshold=0.00006&limit=6`;
-    const res = await fetch(url, {
+    const res = await safeUpstreamFetch(url, {
       headers: { 'User-Agent': 'FishCastAI/1.0', 'Accept-Language': 'ru,en' },
       signal: controller.signal,
     });
@@ -1780,7 +1781,7 @@ async function fetchOverpassMetadata(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const res = await fetch(endpoint, {
+      const res = await safeUpstreamFetch(endpoint, {
         method: 'POST',
         headers: {
           Accept: '*/*',

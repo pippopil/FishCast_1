@@ -33,6 +33,7 @@ import type {
   WaterBodyType,
 } from './src/lib/types.ts';
 import { store } from './src/server/store.ts';
+import { safeUpstreamFetch, setBoundedCacheEntry } from './src/server/security.ts';
 import {
   buildWaterBodyFromGeocodeFeature,
   computeMultiRouteViaProxy,
@@ -89,6 +90,27 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '8mb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Centralized IP rate-limiting for external API proxy & AI endpoints
+  const createRateLimiter = (bucketPrefix: string, maxRequests: number, windowMs = 60_000) => {
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      const ip = req.ip || req.socket.remoteAddress || 'local';
+      if (!store.checkRateLimit(`${bucketPrefix}:${ip}`, maxRequests, windowMs)) {
+        return res.status(429).json({
+          error: 'Слишком много запросов. Повторите попытку через минуту.',
+        });
+      }
+      next();
+    };
+  };
+  app.use(['/api/v1/ai', '/api/v1/vision'], createRateLimiter('ai', 15));
+  app.use(['/api/v1/geocode', '/api/v1/route-multi', '/api/v1/water-bodies/discover'], createRateLimiter('geo', 40));
+  app.use(['/api/v1/weather', '/api/v1/forecast', '/api/v1/water-bodies/nearby'], createRateLimiter('wx', 90));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
@@ -1263,7 +1285,7 @@ async function startServer() {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 3000);
         try {
-          const pRes = await fetch(url, {
+          const pRes = await safeUpstreamFetch(url, {
             headers: { 'User-Agent': 'FishCastAI/1.0' },
             signal: controller.signal,
           });
@@ -1293,7 +1315,7 @@ async function startServer() {
         const timer = setTimeout(() => controller.abort(), 3500);
         try {
           const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=jsonv2&limit=6&accept-language=ru`;
-          const nRes = await fetch(url, {
+          const nRes = await safeUpstreamFetch(url, {
             headers: { 'User-Agent': 'FishCastAI/1.0', 'Accept-Language': 'ru,en' },
             signal: controller.signal,
           });
@@ -1467,7 +1489,7 @@ async function startServer() {
     }
 
     if (!googlePlacesQuotaExceeded) {
-      geocodeCache.set(cacheKey, { expiresAt: Date.now() + 15 * 60 * 1000, items: remoteItems });
+      setBoundedCacheEntry(geocodeCache, cacheKey, { expiresAt: Date.now() + 15 * 60 * 1000, items: remoteItems }, 400);
     }
     const merged = [...localMatches, ...remoteItems.filter((r) => !localMatches.some((l) => l.title === r.title))].slice(0, 12);
     return res.json({

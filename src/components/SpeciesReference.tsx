@@ -3,16 +3,20 @@ import {
   BookOpen,
   Calendar,
   CheckCircle2,
+  Compass,
   Database,
   Fish,
   FlaskConical,
   MapPin,
   RefreshCw,
   Waves,
+  Wrench,
 } from 'lucide-react';
 import { CRAYFISH_SPOTS, type CrayfishSpot } from '../data/crayfishData';
 import { CrayfishReference } from './CrayfishReference';
 import { GroundbaitCalculatorCard } from './GroundbaitCalculatorCard';
+import { LureAdvisorCard } from './LureAdvisorCard';
+import { TackleCalculatorCard } from './TackleCalculatorCard';
 import { recommendLures, waterBodyTypeRu } from '../lib/fishLogic';
 import {
   MONTHS_RU_FULL,
@@ -35,7 +39,7 @@ interface SpeciesReferenceProps {
   onRefreshKnotsCache?: () => Promise<void>;
   onLocateCrayfishSpot?: (spot: CrayfishSpot) => void;
   onSelectWaterBody?: (wb: WaterBody) => void;
-  initialSection?: 'species' | 'groundbait' | 'crayfish' | 'knots';
+  initialSection?: 'species' | 'lures' | 'groundbait' | 'tackle' | 'crayfish' | 'knots';
 }
 
 const KnotDiagramSvg: React.FC<{ type: KnotGuide['svg_type'] }> = ({ type }) => {
@@ -93,7 +97,7 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
   onSelectWaterBody,
   initialSection,
 }) => {
-  const [section, setSection] = useState<'species' | 'groundbait' | 'crayfish' | 'knots'>(
+  const [section, setSection] = useState<'species' | 'lures' | 'groundbait' | 'tackle' | 'crayfish' | 'knots'>(
     initialSection ?? 'species'
   );
   useEffect(() => {
@@ -176,6 +180,19 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setSection('lures')}
+            data-testid="tab-lure-advisor"
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap sm:px-3.5 ${
+              section === 'lures'
+                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <Compass className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="truncate">Приманки</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSection('groundbait')}
             data-testid="tab-groundbait-calc"
             className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap sm:px-3.5 ${
@@ -186,6 +203,19 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
           >
             <FlaskConical className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span className="truncate">Прикормка</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('tackle')}
+            data-testid="tab-tackle-calc"
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap sm:px-3.5 ${
+              section === 'tackle'
+                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <Wrench className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="truncate">Снасть</span>
           </button>
           <button
             type="button"
@@ -655,6 +685,34 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
         </div>
       )}
 
+      {section === 'lures' && (
+        <div className="mt-6 max-w-4xl">
+          <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Выберите водоём для автоподстановки глубины, прозрачности и течения, либо подберите условия вручную.
+            </p>
+            <select
+              aria-label="Водоём для подбора приманок"
+              value={contextWbId}
+              onChange={(e) => setContextWbId(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:w-64"
+            >
+              {waterBodies.map((wb) => (
+                <option key={wb.id} value={wb.id}>
+                  {wb.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <LureAdvisorCard
+            waterBody={contextWb ?? selectedWaterBody}
+            selectedSpecies={activeSpecies ?? null}
+            month={selectedMonth}
+            storageKey={`reference-guide:${(contextWb ?? selectedWaterBody)?.id ?? 'global'}`}
+          />
+        </div>
+      )}
+
       {section === 'groundbait' && (
         <div className="mt-6 max-w-4xl">
           <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -678,6 +736,34 @@ export const SpeciesReference: React.FC<SpeciesReferenceProps> = ({
             waterBody={contextWb ?? selectedWaterBody}
             liveWaterTempC={null}
             selectedFishId={activeSpecies?.id ?? null}
+            month={selectedMonth}
+            storageKey={`reference-guide:${(contextWb ?? selectedWaterBody)?.id ?? 'global'}`}
+          />
+        </div>
+      )}
+
+      {section === 'tackle' && (
+        <div className="mt-6 max-w-4xl">
+          <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Выберите водоём для автоподстановки течения и прозрачности воды, либо настройте параметры снасти вручную.
+            </p>
+            <select
+              aria-label="Водоём для расчёта снасти"
+              value={contextWbId}
+              onChange={(e) => setContextWbId(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:w-64"
+            >
+              {waterBodies.map((wb) => (
+                <option key={wb.id} value={wb.id}>
+                  {wb.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <TackleCalculatorCard
+            waterBody={contextWb ?? selectedWaterBody}
+            selectedSpecies={activeSpecies ?? null}
             month={selectedMonth}
             storageKey={`reference-guide:${(contextWb ?? selectedWaterBody)?.id ?? 'global'}`}
           />

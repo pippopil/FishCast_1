@@ -55,6 +55,9 @@ import {
 } from './IceSafetyCalculatorCard';
 import { SeasonalIceTimelineCard } from './SeasonalIceTimelineCard';
 import { GroundbaitCalculatorCard } from './GroundbaitCalculatorCard';
+import { HourlyHydrologyChartCard } from './HourlyHydrologyChartCard';
+import { TackleCalculatorCard } from './TackleCalculatorCard';
+import { LureAdvisorCard } from './LureAdvisorCard';
 import {
   buildBathymetryProfile,
   buildOptimalDepartureSummary,
@@ -2024,6 +2027,16 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
               </div>
             </div>
 
+            {/* Hourly Atmospheric Pressure & Water Temperature with Activity Peaks (Current Day) */}
+            {weather && selectedSpeciesObj && (
+              <HourlyHydrologyChartCard
+                waterBody={waterBody}
+                species={selectedSpeciesObj}
+                weather={weather}
+                forecast={forecast}
+              />
+            )}
+
             {/* Deep AI Bite & Bathymetry Tactical Brief */}
             <div
               data-testid="ai-tactical-brief-card"
@@ -2140,11 +2153,26 @@ export const WaterBodySheet: React.FC<WaterBodySheetProps> = ({
               </div>
             </div>
 
+            {/* Interactive Lure Advisor (Wobblers, Spoons/Spinners, Silicone) */}
+            <LureAdvisorCard
+              waterBody={waterBody}
+              selectedSpecies={selectedSpeciesObj}
+              month={currentMonth}
+              compact
+            />
+
             {/* Interactive Groundbait, Fraction & Aroma Calculator */}
             <GroundbaitCalculatorCard
               waterBody={waterBody}
               liveWaterTempC={liveWaterTempC}
               selectedFishId={selectedFishId}
+              month={currentMonth}
+            />
+
+            {/* Interactive Tackle, Line Strength & Rod Test Calculator */}
+            <TackleCalculatorCard
+              waterBody={waterBody}
+              selectedSpecies={selectedSpeciesObj}
               month={currentMonth}
             />
           </>

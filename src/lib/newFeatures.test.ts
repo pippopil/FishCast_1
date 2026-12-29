@@ -53,6 +53,21 @@ import {
   type GroundbaitFlow,
   type GroundbaitTargetId,
 } from './groundbaitCalc';
+import { buildHourlyHydrologyDay } from './hourlyHydrology';
+import {
+  buildTackleCopyText,
+  calculateTackleSetup,
+  inferTackleDefaults,
+} from './tackleCalc';
+import {
+  buildLureAdvisorCopyText,
+  inferLureAdvisorDefaults,
+  recommendLuresByConditions,
+} from './lureAdvisor';
+import {
+  isAllowedUpstreamUrl,
+  setBoundedCacheEntry,
+} from '../server/security';
 import type {
   BathymetryPoint,
   BiteForecastResponse,
@@ -1066,6 +1081,322 @@ test('groundbaitCalc normalizes fractions to 100%, responds to water temp/flow, 
   assert.match(copyText, /22°C/);
   assert.match(copyText, /3000 г|3 кг|3\.0 кг/);
   assert.match(copyText, /Арома|Ароматиз/i);
+});
+
+test('hourlyHydrology builds 24 hourly points, reflects thermal inertia and ice dampening, and detects distinct peaks', () => {
+  const summerDate = new Date(2026, 6, 15, 10, 0, 0); // 15 July 2026 10:00 local
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const summerHourly = Array.from({ length: 24 }, (_, h) => ({
+    time: `2026-07-15T${pad(h)}:00`,
+    temp_c: 19 + 7 * Math.sin(((h - 8) / 24) * Math.PI * 2),
+    pressure_hpa: 1012 + 3 * Math.sin(((h - 4) / 24) * Math.PI * 2),
+    wind_speed_ms: 2.8,
+    wind_direction_deg: 210,
+    cloud_cover_pct: 30,
+    shortwave_radiation_wm2: h >= 5 && h <= 20 ? Math.max(0, 620 * Math.sin(((h - 5) / 15) * Math.PI)) : 0,
+    precipitation_mm: 0,
+  }));
+
+  const summerWeather: WeatherSnapshot = {
+    lat: 56.01,
+    lng: 36.85,
+    captured_at: summerDate.toISOString(),
+    pressure_hpa: 1015,
+    pressure_mmhg: 761,
+    pressure_trend: 'steady',
+    air_temp_c: 22.5,
+    water_temp_c: 20.4,
+    wind_speed_ms: 2.8,
+    wind_direction_deg: 210,
+    wind_direction_label: 'ЮЗ',
+    cloud_cover_pct: 30,
+    precipitation_mm: 0,
+    moon_phase: 'Растущая луна',
+    moon_illumination: 45,
+    hourly: summerHourly,
+    source: 'open-meteo',
+  };
+
+  const shallowPond: WaterBody = {
+    ...baseWaterBody,
+    id: 'wb-test-pond',
+    type: 'pond',
+    avg_depth_m: 1.4,
+    max_depth_m: 2.3,
+  };
+
+  const deepDay = buildHourlyHydrologyDay({
+    waterBody: baseWaterBody,
+    species: zanderSpecies,
+    weather: summerWeather,
+    now: summerDate,
+  });
+  const pondDay = buildHourlyHydrologyDay({
+    waterBody: shallowPond,
+    species: zanderSpecies,
+    weather: summerWeather,
+    now: summerDate,
+  });
+
+  // Strict 24-hour structure and exact Open-Meteo source matching
+  assert.equal(deepDay.points.length, 24);
+  assert.equal(deepDay.points[0].label, '00:00');
+  assert.equal(deepDay.points[23].label, '23:00');
+  assert.equal(deepDay.points[10].isCurrentHour, true);
+  assert.equal(deepDay.points[9].isPast, true);
+  assert.equal(deepDay.dataQuality, 'hourly');
+  assert.equal(deepDay.points[6].pressureHpa, Number(summerHourly[6].pressure_hpa.toFixed(1)));
+
+  // Shallow pond must have wider diurnal water temperature swing than deep reservoir
+  const deepSpan = deepDay.waterTempMaxC - deepDay.waterTempMinC;
+  const pondSpan = pondDay.waterTempMaxC - pondDay.waterTempMinC;
+  assert.ok(pondSpan > deepSpan, `Expected pond swing (${pondSpan}) > reservoir swing (${deepSpan})`);
+  assert.ok(pondSpan >= 1.0, 'Expected realistic diurnal warming on shallow summer pond');
+
+  // Distinct, ordered activity peak windows (>= 3h apart)
+  assert.ok(deepDay.peaks.length >= 1 && deepDay.peaks.length <= 3);
+  for (let i = 1; i < deepDay.peaks.length; i++) {
+    assert.ok(deepDay.peaks[i].peakHour - deepDay.peaks[i - 1].peakHour >= 3);
+  }
+  const peakHours = deepDay.points.filter((p) => p.isPeak);
+  assert.equal(peakHours.length, deepDay.peaks.length);
+  assert.ok(peakHours.every((p) => Boolean(p.peakReason)));
+
+  // Winter ice regime buffers water temperature tightly and never drops below 0.2C
+  const winterDate = new Date(2026, 11, 25, 9, 0, 0);
+  const winterWeather: WeatherSnapshot = {
+    ...summerWeather,
+    captured_at: winterDate.toISOString(),
+    air_temp_c: -8,
+    water_temp_c: 1.4,
+    pressure_hpa: 1022,
+    pressure_mmhg: 767,
+    pressure_delta_6h: 5.2,
+    pressure_trend: 'rising',
+    hourly: undefined,
+  };
+  const winterDay = buildHourlyHydrologyDay({
+    waterBody: baseWaterBody,
+    species: zanderSpecies,
+    weather: winterWeather,
+    now: winterDate,
+  });
+  assert.equal(winterDay.isIceRegime, true);
+  assert.equal(winterDay.dataQuality, 'modeled');
+  assert.equal(winterDay.points.length, 24);
+  assert.ok(winterDay.waterTempMinC >= 0.2);
+  assert.ok(winterDay.waterTempMaxC - winterDay.waterTempMinC <= 0.8);
+  assert.ok(winterDay.peaks.length >= 1);
+});
+
+test('tackleCalc scales strength by trophy/cover/flow, enforces weak-link and bite-proof leaders, and computes rod test', () => {
+  const lightSpin = calculateTackleSetup({
+    technique: 'spinning',
+    fishClass: 'predator_soft',
+    trophyWeightKg: 1.0,
+    lineType: 'braid',
+    cover: 'clean',
+    flow: 'calm',
+    clarity: 'clear',
+    rigWeightG: 8,
+  });
+  const heavyPike = calculateTackleSetup({
+    technique: 'spinning',
+    fishClass: 'predator_toothy',
+    trophyWeightKg: 8.0,
+    lineType: 'braid',
+    cover: 'snags_rocks',
+    flow: 'strong',
+    clarity: 'moderate',
+    rigWeightG: 32,
+  });
+
+  // Trophy weight + snags + strong flow strictly increases main line breaking load & rod power
+  assert.ok(heavyPike.mainLine.recommendedKg > lightSpin.mainLine.recommendedKg * 1.8);
+  assert.ok(heavyPike.rod.testMaxG > lightSpin.rod.testMaxG);
+  assert.ok(heavyPike.mainLine.peRange && lightSpin.mainLine.peRange);
+
+  // Toothy predator always receives bite-proof leader
+  assert.equal(heavyPike.leader.isBiteProof, true);
+  assert.equal(heavyPike.leader.material, 'steel_titan');
+
+  // Feeder weak-link rule: hooklength strictly weaker than effective knot strength of main line
+  const feederBream = calculateTackleSetup({
+    technique: 'feeder',
+    fishClass: 'peaceful_cautious',
+    trophyWeightKg: 2.0,
+    lineType: 'braid',
+    cover: 'clean',
+    flow: 'mild',
+    clarity: 'clear',
+    rigWeightG: 60,
+  });
+  assert.equal(feederBream.leader.isBiteProof, false);
+  assert.ok(
+    feederBream.leader.recommendedKg < feederBream.mainLine.effectiveOnKnotKg,
+    'Feeder leader must be strictly weaker than main line knot strength'
+  );
+  assert.ok(feederBream.drag.recommendedKg < feederBream.leader.recommendedKg);
+  assert.ok(feederBream.rod.testMaxG >= 75);
+
+  // Carp rod returns lb test curve
+  const carpSetup = calculateTackleSetup({
+    technique: 'carp',
+    fishClass: 'carp_trophy',
+    trophyWeightKg: 12.0,
+    lineType: 'mono',
+    cover: 'snags_rocks',
+    flow: 'calm',
+    clarity: 'moderate',
+    rigWeightG: 100,
+  });
+  assert.ok(carpSetup.rod.carpTestLb && carpSetup.rod.carpTestLb.includes('lb'));
+  assert.equal(carpSetup.mainLine.peRange, null);
+  assert.equal(carpSetup.chainBars.length, 4);
+
+  // Defaults adapt to river vs reservoir
+  const riverDefaults = inferTackleDefaults({ waterBody: baseRiverBody, species: zanderSpecies, month: 7 });
+  assert.equal(riverDefaults.flow, 'strong');
+  assert.equal(riverDefaults.cover, 'snags_rocks');
+
+  // Copy text formatting
+  const copy = buildTackleCopyText(
+    {
+      technique: 'spinning',
+      fishClass: 'predator_toothy',
+      trophyWeightKg: 8.0,
+      lineType: 'braid',
+      cover: 'snags_rocks',
+      flow: 'strong',
+      clarity: 'moderate',
+      rigWeightG: 32,
+    },
+    heavyPike,
+    'Истринское водохранилище'
+  );
+  assert.match(copy, /Истринское водохранилище/);
+  assert.match(copy, /Основа:/);
+  assert.match(copy, /Поводок:/);
+  assert.match(copy, /Удилище:/);
+  assert.match(copy, /Фрикцион:/);
+});
+
+test('lureAdvisor adapts lure class, dynamic weight, and color palette to depth, clarity, and flow', () => {
+  const deepStrongMurky = recommendLuresByConditions({
+    clarity: 'murky',
+    depthM: 9.5,
+    flow: 'strong',
+    predator: 'zander',
+    familyFilter: 'all',
+    month: 10,
+  });
+
+  const shallowClearStill = recommendLuresByConditions({
+    clarity: 'clear',
+    depthM: 1.5,
+    flow: 'still',
+    predator: 'perch',
+    familyFilter: 'all',
+    month: 7,
+  });
+
+  assert.equal(deepStrongMurky.familyScores.length, 3);
+  assert.equal(deepStrongMurky.recommendations.length, 5);
+  assert.ok(
+    deepStrongMurky.recommendations[0].score < 99,
+    'Top lure score should not saturate at 99%'
+  );
+  assert.ok(
+    new Set(deepStrongMurky.familyScores.map((f) => f.score)).size >= 2,
+    'Family scores should meaningfully differentiate under deep strong murky conditions'
+  );
+  assert.ok(
+    deepStrongMurky.recommendations[0].weightRangeG[1] > shallowClearStill.recommendations[0].weightRangeG[1],
+    'Deep strong current must recommend heavier weights than shallow still water'
+  );
+  assert.ok(
+    deepStrongMurky.primaryColors.some((c) => /firetiger|кислот/i.test(c.label)),
+    'Murky water must recommend high-contrast / chartreuse palette'
+  );
+  assert.ok(
+    shallowClearStill.primaryColors.some((c) => /серебр|натурал|прозрач/i.test(c.label)),
+    'Clear shallow water must recommend natural / translucent palette'
+  );
+
+  // Filter returns only selected family
+  const wobblersOnly = recommendLuresByConditions({
+    clarity: 'clear',
+    depthM: 2.0,
+    flow: 'mild',
+    predator: 'pike',
+    familyFilter: 'wobbler',
+    month: 6,
+  });
+  assert.ok(wobblersOnly.recommendations.length > 0);
+  assert.ok(wobblersOnly.recommendations.every((r) => r.family === 'wobbler'));
+
+  // River defaults pick mild/strong flow and pull depth/clarity from water body
+  const riverDefaults = inferLureAdvisorDefaults({
+    waterBody: baseRiverBody,
+    species: zanderSpecies,
+    month: 9,
+  });
+  assert.equal(riverDefaults.predator, 'zander');
+  assert.equal(riverDefaults.clarity, 'moderate');
+  assert.ok(riverDefaults.flow === 'mild' || riverDefaults.flow === 'strong');
+  assert.equal(riverDefaults.depthM, 3.0);
+
+  // Copy text includes water body name, top family, and top lure
+  const copy = buildLureAdvisorCopyText(
+    {
+      clarity: 'murky',
+      depthM: 9.5,
+      flow: 'strong',
+      predator: 'zander',
+      familyFilter: 'all',
+      month: 10,
+    },
+    deepStrongMurky,
+    'Тестовая река'
+  );
+  assert.match(copy, /Тестовая река/);
+  assert.match(copy, /Лучший класс:/);
+  assert.match(copy, /Топ приманок:/);
+});
+
+test('server security allowlist permits trusted HTTPS APIs and blocks SSRF targets and unbounded caches', () => {
+  assert.equal(
+    isAllowedUpstreamUrl('https://api.open-meteo.com/v1/forecast?latitude=56&longitude=36'),
+    true
+  );
+  assert.equal(
+    isAllowedUpstreamUrl('https://nominatim.openstreetmap.org/search?q=istra'),
+    true
+  );
+  assert.equal(
+    isAllowedUpstreamUrl('https://overpass-api.de/api/interpreter'),
+    true
+  );
+
+  // Block non-HTTPS, unknown hosts, loopback, private LAN, and cloud metadata endpoints
+  assert.equal(isAllowedUpstreamUrl('http://api.open-meteo.com/v1/forecast'), false);
+  assert.equal(isAllowedUpstreamUrl('https://evil.example.com/hook'), false);
+  assert.equal(isAllowedUpstreamUrl('https://127.0.0.1:8080/admin'), false);
+  assert.equal(isAllowedUpstreamUrl('https://localhost/internal'), false);
+  assert.equal(isAllowedUpstreamUrl('https://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isAllowedUpstreamUrl('https://10.0.0.5/secret'), false);
+  assert.equal(isAllowedUpstreamUrl('https://192.168.1.1/status'), false);
+  assert.equal(isAllowedUpstreamUrl('https://user:pass@api.open-meteo.com/v1/forecast'), false);
+
+  // Bounded cache evicts oldest entries cleanly
+  const cache = new Map<string, number>();
+  setBoundedCacheEntry(cache, 'a', 1, 2);
+  setBoundedCacheEntry(cache, 'b', 2, 2);
+  setBoundedCacheEntry(cache, 'c', 3, 2);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.has('a'), false);
+  assert.equal(cache.get('b'), 2);
+  assert.equal(cache.get('c'), 3);
 });
 
 
